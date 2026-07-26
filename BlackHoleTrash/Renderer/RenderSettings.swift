@@ -17,6 +17,35 @@ enum AppearancePreset: String, CaseIterable, Identifiable, Codable {
     }
 }
 
+enum RenderDebugMode: String, CaseIterable, Identifiable, Codable {
+    case none
+    case cursorSource
+    case cursorHistoricalSource
+    case cursorDelay
+    case cursorPathOrder
+    case cursorOpticalAlpha
+    case cursorDirectSuppression
+    case cursorTravelTime
+    case cursorOrbitCount
+    case cursorClassification
+    case cursorLocalCoordinates
+    case gravitationalAcceleration
+    case angularMomentum
+    case tidalStress
+    case breakupThreshold
+    case fragmentHierarchy
+    case particleVelocity
+    case horizonExtinction
+    case redshiftFactor
+    case absorptionEventState
+    case transactionVersusVisualState
+
+    var id: String { rawValue }
+    var shaderValue: UInt32 {
+        UInt32(Self.allCases.firstIndex(of: self) ?? 0)
+    }
+}
+
 struct RenderSettings: Codable, Equatable {
     var appearancePreset: AppearancePreset = .default
     var qualityPreset: QualityPreset = .high
@@ -44,6 +73,16 @@ struct RenderSettings: Codable, Equatable {
     var internalRenderScale: Float = 1
     var cursorAfterimageEnabled = true
     var cursorAfterimageIntensity: Float = 0.72
+    var absorptionAnimationEnabled = true
+    var absorptionCaptureStrength: Float = 1
+    var tidalDeformationStrength: Float = 1
+    var fragmentationAmount: Float = 1
+    var absorptionParticleAmount: Float = 1
+    var absorptionRedshiftStrength: Float = 1
+    var absorptionTimeSlowingStrength: Float = 1
+    var absorptionDurationMultiplier: Float = 1
+    var absorptionResponseStrength: Float = 1
+    var debugMode: RenderDebugMode = .none
     var diagnosticsEnabled = false
 
     mutating func apply(_ preset: AppearancePreset) {

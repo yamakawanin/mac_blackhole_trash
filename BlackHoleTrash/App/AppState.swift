@@ -140,6 +140,12 @@ final class AppState: ObservableObject {
         return TrashStatistics.normalizedMass(totalBytes: statistics.totalBytes)
     }
 
+    /// Filesystem state remains authoritative; this only controls whether a
+    /// successful Trash result starts the visual matter simulation.
+    var absorptionAnimationEnabled: Bool {
+        rendererSettings.absorptionAnimationEnabled
+    }
+
     func text(_ english: String, _ chinese: String) -> String {
         language == .simplifiedChinese ? chinese : english
     }

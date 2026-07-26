@@ -441,35 +441,59 @@ final class BlackHoleWindowController: NSObject {
         }
     }
 
-    func beginConsumption(proxies: [DragVisualProxy], totalCount: Int) {
+    func beginConsumption(
+        proxies: [DragVisualProxy],
+        totalCount: Int,
+        release: DragReleaseKinematics? = nil
+    ) {
         consumption.begin(itemCount: totalCount)
-        let duration = consumption.event?.duration ?? 0.8
-        displays.forEach {
-            $0.renderer.resetTemporalHistory()
-            $0.renderer.loadProxyIcons(proxies)
-            $0.renderer.consumption = consumption.event
-            let bounds = $0.metalView.bounds
-            let sample = $0.renderer.interaction
+        let duration = (consumption.event?.duration ?? 0.8) *
+            TimeInterval(appState.rendererSettings.absorptionDurationMultiplier)
+        displays.forEach { display in
+            display.renderer.resetTemporalHistory()
+            display.renderer.loadProxyIcons(proxies)
+            display.renderer.consumption = consumption.event
+            let bounds = display.metalView.bounds
+            let sample = display.renderer.interaction
+            let releasePoint: CGPoint
+            if let release {
+                let overlayPoint = display.overlay.convertPoint(
+                    fromScreen: release.position
+                )
+                releasePoint = display.metalView.convert(
+                    overlayPoint,
+                    from: display.overlay.contentView
+                )
+            } else {
+                releasePoint = sample.current
+            }
             let source = SIMD2<Float>(
-                Float(sample.current.x / max(bounds.width, 1)),
-                Float(1 - sample.current.y / max(bounds.height, 1))
+                Float(releasePoint.x / max(bounds.width, 1)),
+                Float(1 - releasePoint.y / max(bounds.height, 1))
             )
+            let releaseVelocity = release?.velocity ?? sample.velocity
             let velocity = SIMD2<Float>(
-                Float(sample.velocity.dx / max(bounds.width, 1)),
-                Float(-sample.velocity.dy / max(bounds.height, 1))
+                Float(releaseVelocity.dx / max(bounds.width, 1)),
+                Float(-releaseVelocity.dy / max(bounds.height, 1))
             )
-            if let event = consumption.event {
-                $0.renderer.fileAbsorption = FileAbsorptionEvent(
+            if let event = consumption.event,
+               appState.absorptionAnimationEnabled,
+               release.map({ candidate in
+                   display.screen.frame.contains(candidate.position)
+               }) ?? true {
+                display.renderer.fileAbsorption = FileAbsorptionEvent(
                     startTime: event.startTime,
                     itemCount: totalCount,
                     sourcePosition: source,
                     inheritedVelocity: velocity,
-                    duration: event.duration
+                    duration: duration
                 )
+            } else {
+                display.renderer.fileAbsorption = nil
             }
-            $0.metalView.isPaused = false
-            let maximum = $0.screen.maximumFramesPerSecond
-            $0.metalView.preferredFramesPerSecond =
+            display.metalView.isPaused = false
+            let maximum = display.screen.maximumFramesPerSecond
+            display.metalView.preferredFramesPerSecond =
                 maximum >= 120 && appState.rendererSettings.qualityPreset == .ultra
                 ? 120 : 60
         }

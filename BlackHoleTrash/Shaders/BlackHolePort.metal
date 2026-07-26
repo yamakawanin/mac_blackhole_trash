@@ -213,13 +213,6 @@ static float4 bhSampleOpticalCursor(
         any(sourceUV < 0.0) || any(sourceUV > 1.0)) {
         return 0.0;
     }
-    float directDistance = length(
-        (displayUV - cursorOptics.directCursorPosition) * frame.resolution
-    );
-    if (directDistance < cursorOptics.directSuppressionRadiusPixels) {
-        return 0.0;
-    }
-
     float normalizedDelay = saturate(
         travelDelay / max(cursorOptics.maximumDelay, 1e-4)
     );
@@ -229,6 +222,25 @@ static float4 bhSampleOpticalCursor(
     );
     float4 delayed = cursorSamples[index].positionAndVisibility;
     if (delayed.w <= 0.0) return 0.0;
+    float directDistance = length(
+        (displayUV - cursorOptics.directCursorPosition) * frame.resolution
+    );
+    float historicalMarkerDistance = length(
+        (displayUV - delayed.xy) * frame.resolution
+    );
+    if (cursorOptics.debugMode == 1u) {
+        if (directDistance < 5.0) return float4(1.0, 0.0, 0.0, 1.0);
+        if (historicalMarkerDistance < 5.0) return float4(0.0, 1.0, 0.0, 1.0);
+    }
+    if (cursorOptics.debugMode == 2u && historicalMarkerDistance < 6.0) {
+        return float4(0.0, 1.0, 0.0, 1.0);
+    }
+    if (directDistance < cursorOptics.directSuppressionRadiusPixels) {
+        if (cursorOptics.debugMode == 6u) {
+            return float4(1.0, 0.8, 0.0, 0.72);
+        }
+        return 0.0;
+    }
 
     float2 cursorSizeUV = cursorOptics.textureSizePixels /
         max(frame.resolution, float2(1.0));
@@ -248,6 +260,36 @@ static float4 bhSampleOpticalCursor(
     float delayAttenuation = exp(-0.32 * normalizedDelay);
     cursor.a *= cursorOptics.intensity * orderAttenuation * delayAttenuation;
     cursor.rgb *= cursorOptics.intensity * orderAttenuation * delayAttenuation;
+    if (cursor.a > 0.001) {
+        if (cursorOptics.debugMode == 3u ||
+            cursorOptics.debugMode == 7u) {
+            cursor.rgb = mix(
+                float3(0.0, 0.35, 1.0),
+                float3(1.0, 0.05, 0.0),
+                normalizedDelay
+            ) * cursor.a;
+        } else if (cursorOptics.debugMode == 4u ||
+                   cursorOptics.debugMode == 8u) {
+            float orderBand = saturate(pathOrder / 3.0);
+            cursor.rgb = mix(
+                float3(0.1, 1.0, 0.25),
+                float3(0.8, 0.05, 1.0),
+                orderBand
+            ) * cursor.a;
+        } else if (cursorOptics.debugMode == 5u) {
+            cursor.rgb = float3(cursor.a);
+        } else if (cursorOptics.debugMode == 9u) {
+            cursor.rgb = (pathOrder < 0.5
+                ? float3(0.1, 0.8, 1.0)
+                : float3(1.0, 0.3, 0.05)) * cursor.a;
+        } else if (cursorOptics.debugMode == 10u) {
+            cursor.rgb = float3(
+                saturate(delayed.x),
+                saturate(delayed.y),
+                0.2
+            ) * cursor.a;
+        }
+    }
     return cursor;
 }
 

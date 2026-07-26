@@ -21,6 +21,12 @@ struct FileAbsorptionEvent: Sendable {
     var inheritedVelocity: SIMD2<Float>
     var duration: TimeInterval
 
+    var generation: UInt32 {
+        var hasher = Hasher()
+        hasher.combine(transactionID)
+        return UInt32(truncatingIfNeeded: hasher.finalize())
+    }
+
     func progress(at time: TimeInterval) -> Float {
         Float(min(max((time - startTime) / max(duration, 0.01), 0), 1))
     }
@@ -48,5 +54,13 @@ struct FileAbsorptionUniforms {
     var fineParticleCount: UInt32 = 600
     var phase: UInt32 = FileAbsorptionPhase.preview.rawValue
     var reduceMotion: UInt32 = 0
-    var padding = SIMD2<UInt32>(repeating: 0)
+    var captureStrength: Float = 1
+    var tidalStrength: Float = 1
+    var fragmentationAmount: Float = 1
+    var redshiftStrength: Float = 1
+    var timeSlowingStrength: Float = 1
+    var responseStrength: Float = 1
+    var debugMode: UInt32 = 0
+    var generation: UInt32 = 0
+    var padding: UInt32 = 0
 }

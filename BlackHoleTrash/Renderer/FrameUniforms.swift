@@ -51,7 +51,8 @@ struct CursorOpticsUniforms {
     var intensity: Float = 0.26
     var sampleCount: UInt32 = UInt32(CursorOpticsState.delayBucketCount)
     var enabled: UInt32 = 1
-    var padding = SIMD2<UInt32>(repeating: 0)
+    var debugMode: UInt32 = 0
+    var padding: UInt32 = 0
 }
 
 struct ShaderRenderSettings {

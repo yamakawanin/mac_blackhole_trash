@@ -31,9 +31,56 @@
 - Quality presets render 12/18/24/32 large fragments per detailed file and
   300/600/1000/1500 fine particles. Reduced Motion omits the fine-particle
   pass.
+- Fine particles run in `fileAbsorptionUpdateKernel` with a softened
+  inverse-square field, capped delta time, two semi-implicit substeps,
+  release-velocity inheritance, turbulence and finite-value recovery.
 - Approaching matter redshifts and fades only at horizon crossing. Failed
   filesystem operations never enter this pass and retain the existing recoil
   animation plus visible error.
+- Settings expose animation enablement, capture, tidal, fragmentation,
+  particle, redshift, near-horizon slowing, duration and response controls.
+
+## Temporal and diagnostic integration
+
+- TAA compares current and historical colour/alpha and locally rejects rapidly
+  changing optical cursor, fragment and dust pixels. Photon-ring pixels use a
+  reduced history weight without resetting the whole frame.
+- Bloom extraction and resolve both mask the event-horizon interior.
+- Debug builds expose ten cursor views and ten absorption/transaction views.
+  Cursor source mode uses a red real-source marker and green selected-history
+  marker; normal optical images retain their cursor colour.
+
+## Modified-file map
+
+- `AppState.swift`: exposes visual absorption enablement while leaving Trash
+  state authoritative.
+- `DragDropView.swift`: snapshots release position and velocity before the
+  asynchronous Trash transaction.
+- `BlackHoleWindowController.swift`: converts global cursor/release data into
+  per-display local coordinates and starts successful absorption only on the
+  originating display.
+- `FrameUniforms.swift` / `SharedTypes.h`: matching cursor-delay, optical and
+  file-matter ABI.
+- `RenderSettings.swift`, `SettingsStore.swift`, `SettingsView.swift`: optical,
+  absorption and debug controls plus non-destructive legacy-settings merging.
+- `MetalRenderer.swift`: fixed cursor delay upload, separate cursor source,
+  post-lensing file render pipelines, GPU compute integration, quality budgets,
+  local frame-rate changes and pass ordering.
+- `SceneAssembly.metal`: removes scene-baked cursor/consumption duplicates while
+  retaining background, drag-preview and failure-ejection content.
+- `BlackHolePort.metal`: path metrics, delayed optical cursor sampling, direct
+  suppression, path-order attenuation and cursor debug views.
+- `FileAbsorption.metal`: coherent icon fragmentation, GPU particle integration,
+  icon-colour sampling, redshift/extinction and matter debug views.
+- `PostProcessing.metal`: local TAA rejection and shadow-safe bloom.
+- `CursorOptics/*`: bounded history, OS arrow texture/hotspot, state and
+  canonical RK4 reference.
+- `Absorption/*`: event phases, controller, release tracking, icon colour helper
+  and CPU physics reference.
+- `Tests/*`: optics, absorption physics, ABI, render-pass, safety and settings
+  migration coverage.
+- `README.md` / `PORTING_PLAN.md`: updated architecture, use, safety and
+  verification boundaries.
 
 ## Verification boundary
 
@@ -44,3 +91,15 @@
   Trash transaction behavior.
 - A screenshot or runtime visual claim is made only after launching the current
   Release artifact and inspecting a real capture.
+
+## Reproduce
+
+```sh
+xcodebuild -project BlackHoleTrash.xcodeproj \
+  -scheme "BlackHole Trash" -configuration Debug \
+  -derivedDataPath /tmp/blackhole-tests test CODE_SIGNING_ALLOWED=NO
+
+xcodebuild -project BlackHoleTrash.xcodeproj \
+  -scheme "BlackHole Trash" -configuration Release \
+  -derivedDataPath /tmp/blackhole-release build
+```

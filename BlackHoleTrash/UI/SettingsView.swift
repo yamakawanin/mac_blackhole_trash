@@ -30,6 +30,10 @@ struct SettingsView: View {
                     isOn: setting(\.cursorAfterimageEnabled)
                 )
                 Toggle(
+                    t("File absorption animation", "文件吸收动画"),
+                    isOn: setting(\.absorptionAnimationEnabled)
+                )
+                Toggle(
                     t("Lock black-hole position", "锁定黑洞位置"),
                     isOn: Binding(
                         get: { appState.positionLocked },
@@ -91,6 +95,47 @@ struct SettingsView: View {
                     settingSlider(t("Bloom intensity", "泛光强度"), \.bloomIntensity, 0...1.5)
                     settingSlider(t("Bloom radius", "泛光半径"), \.bloomRadius, 0...24)
                     settingSlider(t("Internal render scale", "内部渲染比例"), \.internalRenderScale, 0.5...1.25)
+                    Divider()
+                    settingSlider(
+                        t("Absorption capture strength", "吸收捕获强度"),
+                        \.absorptionCaptureStrength,
+                        0...2
+                    )
+                    settingSlider(
+                        t("Tidal deformation", "潮汐形变强度"),
+                        \.tidalDeformationStrength,
+                        0...2
+                    )
+                    settingSlider(
+                        t("Fragmentation amount", "碎裂程度"),
+                        \.fragmentationAmount,
+                        0...2
+                    )
+                    settingSlider(
+                        t("Absorption particles", "吸收粒子数量"),
+                        \.absorptionParticleAmount,
+                        0...1.5
+                    )
+                    settingSlider(
+                        t("Absorption redshift", "吸收红移强度"),
+                        \.absorptionRedshiftStrength,
+                        0...2
+                    )
+                    settingSlider(
+                        t("Near-horizon slowing", "近视界减速强度"),
+                        \.absorptionTimeSlowingStrength,
+                        0...2
+                    )
+                    settingSlider(
+                        t("Absorption duration", "吸收持续时间"),
+                        \.absorptionDurationMultiplier,
+                        0.6...2
+                    )
+                    settingSlider(
+                        t("Black-hole response", "黑洞响应强度"),
+                        \.absorptionResponseStrength,
+                        0...2
+                    )
                     Stepper(
                         "\(t("Geodesic steps", "测地线步数")): \(appState.rendererSettings.geodesicSteps)",
                         value: setting(\.geodesicSteps),
@@ -180,6 +225,14 @@ struct SettingsView: View {
                 Picker(t("Quality preset", "质量预设"), selection: qualityBinding) {
                     ForEach(QualityPreset.allCases) {
                         Text($0.title).tag($0)
+                    }
+                }
+                Picker(
+                    t("Renderer debug view", "渲染调试视图"),
+                    selection: setting(\.debugMode)
+                ) {
+                    ForEach(RenderDebugMode.allCases) {
+                        Text($0.rawValue).tag($0)
                     }
                 }
             }

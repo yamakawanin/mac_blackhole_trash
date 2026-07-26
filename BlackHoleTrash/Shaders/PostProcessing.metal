@@ -9,6 +9,7 @@
 fragment half4 bloomExtractFragment(
     RasterData in [[stage_in]],
     constant ShaderRenderSettings &settings [[buffer(0)]],
+    constant FrameUniforms &frame [[buffer(1)]],
     texture2d<half> hdrTexture [[texture(0)]]
 ) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
@@ -19,6 +20,11 @@ fragment half4 bloomExtractFragment(
         settings.bloomThreshold + 0.35,
         brightness
     );
+    float aspect = frame.resolution.x / max(frame.resolution.y, 1.0);
+    float2 p = (in.uv - frame.blackHoleCenter) * float2(aspect, 1.0);
+    float shadow = max(settings.holeRadius, 0.025) *
+        mix(0.68, 1.42, frame.normalizedTrashMass);
+    weight *= smoothstep(shadow * 1.05, shadow * 1.38, length(p));
     return half4(half3(source.rgb * weight), half(source.a * weight));
 }
 
@@ -52,6 +58,12 @@ fragment half4 temporalAAFragment(
     float2 texel = 1.0 / max(frame.resolution, float2(1.0));
     float4 current = float4(currentTexture.sample(s, in.uv));
     float4 bloom = float4(bloomTexture.sample(s, in.uv));
+    float aspect = frame.resolution.x / max(frame.resolution.y, 1.0);
+    float2 blackHoleOffset =
+        (in.uv - frame.blackHoleCenter) * float2(aspect, 1.0);
+    float shadow = max(settings.holeRadius, 0.025) *
+        mix(0.68, 1.42, frame.normalizedTrashMass);
+    bloom *= smoothstep(shadow * 1.04, shadow * 1.42, length(blackHoleOffset));
     current.rgb += bloom.rgb * settings.bloomIntensity;
     current.a = max(current.a, bloom.a * settings.bloomIntensity);
     float sceneChange = max(
@@ -90,6 +102,18 @@ fragment half4 temporalAAFragment(
         maximum
     );
     float historyWeight = mix(0.84, 0.0, sceneChange);
+    float4 rawHistory = float4(historyTexture.sample(s, in.uv));
+    float colourDelta = max(
+        max(abs(current.r - rawHistory.r), abs(current.g - rawHistory.g)),
+        max(abs(current.b - rawHistory.b), abs(current.a - rawHistory.a))
+    );
+    float dynamicRejection = smoothstep(0.025, 0.16, colourDelta);
+    float photonRing = 1.0 - smoothstep(
+        shadow * 1.35,
+        shadow * 2.25,
+        length(blackHoleOffset)
+    );
+    historyWeight *= 1.0 - max(dynamicRejection, photonRing * 0.55);
     return half4(mix(current, history, historyWeight));
 }
 

@@ -1,5 +1,7 @@
 import MetalKit
 import QuartzCore
+import ImageIO
+import UniformTypeIdentifiers
 
 struct RendererDiagnostics: Sendable {
     var fps: Double = 0
@@ -30,6 +32,14 @@ private final class GPUFrameTimingStore: @unchecked Sendable {
     }
 }
 
+private final class DiagnosticReadback: @unchecked Sendable {
+    let buffer: MTLBuffer
+
+    init(_ buffer: MTLBuffer) {
+        self.buffer = buffer
+    }
+}
+
 @MainActor
 final class MetalRenderer: NSObject, MTKViewDelegate {
     private let device: MTLDevice
@@ -44,6 +54,8 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     private let particleRenderPipeline: MTLRenderPipelineState
     private let fileFragmentPipeline: MTLRenderPipelineState
     private let fileDustPipeline: MTLRenderPipelineState
+    private let fileParticleUpdatePipeline: MTLComputePipelineState
+    private let absorptionParticleBuffer: MTLBuffer
 
     private var sceneTexture: MTLTexture?
     private var hdrTexture: MTLTexture?
@@ -65,6 +77,13 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     private var pressureFrames = 0
     private var adaptivePressure = 0
     private var displayedMass: Float = 0
+    private var diagnosticFramePath =
+        ProcessInfo.processInfo.environment["BLACKHOLE_CAPTURE_FRAME"]
+    private var diagnosticFrameDelay = 20
+    private let diagnosticCursorEnabled =
+        ProcessInfo.processInfo.environment[
+            "BLACKHOLE_DIAGNOSTIC_CURSOR"
+        ] == "1"
 
     var normalizedMass: Float = 0
     var settings = RenderSettings() {
@@ -109,7 +128,10 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
               let fileFragmentVertex = library.makeFunction(name: "fileFragmentVertex"),
               let fileFragmentFragment = library.makeFunction(name: "fileFragmentFragment"),
               let fileDustVertex = library.makeFunction(name: "fileDustVertex"),
-              let fileDustFragment = library.makeFunction(name: "fileDustFragment")
+              let fileDustFragment = library.makeFunction(name: "fileDustFragment"),
+              let fileParticleUpdate = library.makeFunction(
+                name: "fileAbsorptionUpdateKernel"
+              )
         else { return nil }
         self.device = device
         commandQueue = queue
@@ -181,6 +203,22 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             descriptor: particleDescriptor
         ) else { return nil }
         particleRenderPipeline = particlePipeline
+        guard let fileUpdatePipeline = try? device.makeComputePipelineState(
+                  function: fileParticleUpdate
+              ),
+              let absorptionBuffer = device.makeBuffer(
+                  length: 1_500 * 32,
+                  options: .storageModeShared
+              )
+        else { return nil }
+        fileParticleUpdatePipeline = fileUpdatePipeline
+        absorptionParticleBuffer = absorptionBuffer
+        absorptionParticleBuffer.label = "GPU absorption matter particles"
+        memset(
+            absorptionParticleBuffer.contents(),
+            0,
+            absorptionParticleBuffer.length
+        )
 
         func makeMatterPipeline(
             vertexFunction: MTLFunction,
@@ -263,6 +301,11 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         let now = ProcessInfo.processInfo.systemUptime
         let collapse = collapseProgress(now: now)
         let burst = burstProgress(now: now)
+        let absorptionPulse: Float = {
+            guard let progress = consumption?.progress else { return 0 }
+            return exp(-pow((progress - 0.92) / 0.08, 2)) *
+                settings.absorptionResponseStrength * 0.22
+        }()
         let delta = Float(min(max(now - previousTime, 0), 0.1))
         displayedMass += (normalizedMass - displayedMass) * min(delta * 2.8, 1)
         let particleCount = effectiveParticleCount()
@@ -283,7 +326,9 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             collapseProgress: collapse,
             reduceMotion: reduceMotion ? 1 : 0,
             historyValid: historyValid ? 1 : 0,
-            particleBurst: reduceMotion ? 0 : particleBurst(burst: burst),
+            particleBurst: reduceMotion
+                ? 0
+                : max(particleBurst(burst: burst), absorptionPulse),
             padding: particleCount,
             proxyCount: UInt32(
                 consumption?.detailedItemCount ?? ejection?.detailedItemCount ?? 0
@@ -320,7 +365,12 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             proxyIconsActive: proxyIconTexture == nil ? 0 : 1,
             proceduralActive: proceduralBackgroundEnabled ? 1 : 0
         )
-        let cursorPosition = cursorPositionProvider?()
+        let cursorPosition = diagnosticCursorEnabled
+            ? CGPoint(
+                x: 0.505,
+                y: 0.5
+            )
+            : cursorPositionProvider?()
         cursorHistory.record(position: cursorPosition, at: now)
         var cursorSamples = cursorHistory.delayTable(now: now)
         var cursorOptics = CursorOpticsUniforms(
@@ -331,10 +381,13 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             } ?? SIMD2(-10, -10),
             directSuppressionRadiusPixels: 18,
             maximumDelay: 1.6,
-            intensity: settings.cursorAfterimageIntensity,
+            intensity: diagnosticCursorEnabled
+                ? 1 : settings.cursorAfterimageIntensity,
             sampleCount: UInt32(cursorSamples.count),
-            enabled: settings.cursorAfterimageEnabled && !reduceMotion ? 1 : 0,
-            padding: .zero
+            enabled: settings.cursorAfterimageEnabled || diagnosticCursorEnabled
+                ? 1 : 0,
+            debugMode: settings.debugMode.shaderValue,
+            padding: 0
         )
 
         encodeScene(
@@ -372,7 +425,8 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             hdr: hdrTexture,
             first: bloomTextureA,
             second: bloomTextureB,
-            settings: &shaderSettings
+            settings: &shaderSettings,
+            frame: &frame
         )
         encodeTemporalAA(
             commandBuffer,
@@ -406,6 +460,12 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             commandBuffer,
             pass: finalPass,
             source: resolvedTexture
+        )
+        encodeDiagnosticFrameCapture(
+            commandBuffer,
+            drawable: drawable,
+            width: Int(view.drawableSize.width),
+            height: Int(view.drawableSize.height)
         )
 
         commandBuffer.present(drawable)
@@ -535,17 +595,26 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         else { return }
         let itemCount = UInt32(min(max(event.itemCount, 1), 12))
         let fragments: UInt32
-        let dust: UInt32
+        let baseDust: UInt32
         switch settings.qualityPreset {
         case .low:
-            fragments = 12; dust = 300
+            fragments = 12; baseDust = 300
         case .medium:
-            fragments = 18; dust = 600
+            fragments = 18; baseDust = 600
         case .high, .originalGhosttyMatch:
-            fragments = 24; dust = 1_000
+            fragments = 24; baseDust = 1_000
         case .ultra:
-            fragments = 32; dust = 1_500
+            fragments = 32; baseDust = 1_500
         }
+        let dust = UInt32(
+            min(
+                max(
+                    Float(baseDust) * settings.absorptionParticleAmount,
+                    0
+                ),
+                1_500
+            )
+        )
         var uniforms = FileAbsorptionUniforms(
             sourcePosition: event.sourcePosition,
             inheritedVelocity: event.inheritedVelocity,
@@ -555,8 +624,44 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             fineParticleCount: dust,
             phase: event.phase(at: now).rawValue,
             reduceMotion: reduceMotion ? 1 : 0,
-            padding: .zero
+            captureStrength: settings.absorptionCaptureStrength,
+            tidalStrength: settings.tidalDeformationStrength,
+            fragmentationAmount: settings.fragmentationAmount,
+            redshiftStrength: settings.absorptionRedshiftStrength,
+            timeSlowingStrength: settings.absorptionTimeSlowingStrength,
+            responseStrength: settings.absorptionResponseStrength,
+            debugMode: settings.debugMode.shaderValue,
+            generation: event.generation,
+            padding: 0
         )
+        if dust > 0, let compute = buffer.makeComputeCommandEncoder() {
+            compute.label = "GPU file-matter semi-implicit integration"
+            compute.setComputePipelineState(fileParticleUpdatePipeline)
+            compute.setBuffer(absorptionParticleBuffer, offset: 0, index: 0)
+            compute.setBytes(
+                &frame,
+                length: MemoryLayout<FrameUniforms>.stride,
+                index: 1
+            )
+            compute.setBytes(
+                &uniforms,
+                length: MemoryLayout<FileAbsorptionUniforms>.stride,
+                index: 2
+            )
+            let width = min(
+                fileParticleUpdatePipeline.maxTotalThreadsPerThreadgroup,
+                128
+            )
+            compute.dispatchThreads(
+                MTLSize(width: Int(dust), height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(
+                    width: width,
+                    height: 1,
+                    depth: 1
+                )
+            )
+            compute.endEncoding()
+        }
         guard let encoder = buffer.makeRenderCommandEncoder(
             descriptor: renderPass(target: target, clear: false)
         ) else { return }
@@ -586,6 +691,12 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                 length: MemoryLayout<FileAbsorptionUniforms>.stride,
                 index: 1
             )
+            encoder.setVertexBuffer(
+                absorptionParticleBuffer,
+                offset: 0,
+                index: 2
+            )
+            encoder.setFragmentTexture(proxyIconTexture, index: 0)
             encoder.drawPrimitives(
                 type: .point,
                 vertexStart: 0,
@@ -600,7 +711,8 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         hdr: MTLTexture,
         first: MTLTexture,
         second: MTLTexture,
-        settings: inout ShaderRenderSettings
+        settings: inout ShaderRenderSettings,
+        frame: inout FrameUniforms
     ) {
         if let extract = buffer.makeRenderCommandEncoder(
             descriptor: renderPass(target: first, clear: true)
@@ -608,6 +720,11 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             extract.label = "Bloom bright extraction"
             extract.setRenderPipelineState(bloomExtractPipeline)
             extract.setFragmentBytes(&settings, length: MemoryLayout<ShaderRenderSettings>.stride, index: 0)
+            extract.setFragmentBytes(
+                &frame,
+                length: MemoryLayout<FrameUniforms>.stride,
+                index: 1
+            )
             extract.setFragmentTexture(hdr, index: 0)
             extract.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             extract.endEncoding()
@@ -683,6 +800,95 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentTexture(source, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
+    }
+
+    private func encodeDiagnosticFrameCapture(
+        _ commandBuffer: MTLCommandBuffer,
+        drawable: CAMetalDrawable,
+        width: Int,
+        height: Int
+    ) {
+        guard let path = diagnosticFramePath else { return }
+        if diagnosticFrameDelay > 0 {
+            diagnosticFrameDelay -= 1
+            return
+        }
+        let bytesPerRow = ((max(width, 1) * 4 + 255) / 256) * 256
+        guard let readback = device.makeBuffer(
+                  length: bytesPerRow * max(height, 1),
+                  options: .storageModeShared
+              ),
+              let blit = commandBuffer.makeBlitCommandEncoder()
+        else { return }
+        diagnosticFramePath = nil
+        blit.label = "One-shot diagnostic final-frame readback"
+        blit.copy(
+            from: drawable.texture,
+            sourceSlice: 0,
+            sourceLevel: 0,
+            sourceOrigin: .init(x: 0, y: 0, z: 0),
+            sourceSize: .init(
+                width: max(width, 1),
+                height: max(height, 1),
+                depth: 1
+            ),
+            to: readback,
+            destinationOffset: 0,
+            destinationBytesPerRow: bytesPerRow,
+            destinationBytesPerImage: bytesPerRow * max(height, 1)
+        )
+        blit.endEncoding()
+        let capturedReadback = DiagnosticReadback(readback)
+        commandBuffer.addCompletedHandler { _ in
+            Self.writeDiagnosticPNG(
+                readback: capturedReadback,
+                width: max(width, 1),
+                height: max(height, 1),
+                bytesPerRow: bytesPerRow,
+                path: path
+            )
+        }
+    }
+
+    nonisolated private static func writeDiagnosticPNG(
+        readback: DiagnosticReadback,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        path: String
+    ) {
+        guard let provider = CGDataProvider(
+                  dataInfo: nil,
+                  data: readback.buffer.contents(),
+                  size: readback.buffer.length,
+                  releaseData: { _, _, _ in }
+              ),
+              let image = CGImage(
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 32,
+                  bytesPerRow: bytesPerRow,
+                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                  bitmapInfo: CGBitmapInfo(
+                    rawValue:
+                        CGImageAlphaInfo.premultipliedFirst.rawValue |
+                        CGBitmapInfo.byteOrder32Little.rawValue
+                  ),
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: false,
+                  intent: .defaultIntent
+              ),
+              let destination = CGImageDestinationCreateWithURL(
+                  URL(fileURLWithPath: path) as CFURL,
+                  UTType.png.identifier as CFString,
+                  1,
+                  nil
+              )
+        else { return }
+        CGImageDestinationAddImage(destination, image, nil)
+        CGImageDestinationFinalize(destination)
     }
 
     private func renderPass(target: MTLTexture, clear: Bool) -> MTLRenderPassDescriptor {

@@ -134,6 +134,15 @@ final class DragDropView: NSView {
         // Capture icon/name metadata while source URLs still exist. These
         // application-owned snapshots remain renderable after Finder hands off.
         let visualProxies = urls.compactMap(DragVisualProxy.init)
+        let localRelease = convert(sender.draggingLocation, from: nil)
+        let windowRelease = convert(localRelease, to: nil)
+        let release = DragReleaseKinematics(
+            position: window.map {
+                $0.convertPoint(toScreen: windowRelease)
+            } ?? NSEvent.mouseLocation,
+            velocity: dragVelocityTracker.latest.velocity,
+            timestamp: ProcessInfo.processInfo.systemUptime
+        )
         // This is the first filesystem-mutating point: AppKit has accepted the
         // drop and the user has released the mouse.
         appState.dragState = .dropAccepted
@@ -163,7 +172,8 @@ final class DragDropView: NSView {
                 appState.dragState = .consuming
                 appState.windowController?.beginConsumption(
                     proxies: successfulProxies,
-                    totalCount: succeeded.count
+                    totalCount: succeeded.count,
+                    release: release
                 )
             }
             let failedSet = Set(

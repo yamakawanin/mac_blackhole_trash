@@ -68,7 +68,8 @@ struct CursorOpticsUniforms {
     float intensity;
     uint sampleCount;
     uint enabled;
-    uint2 padding;
+    uint debugMode;
+    uint padding;
 };
 
 struct FileAbsorptionUniforms {
@@ -80,7 +81,15 @@ struct FileAbsorptionUniforms {
     uint fineParticleCount;
     uint phase;
     uint reduceMotion;
-    uint2 padding;
+    float captureStrength;
+    float tidalStrength;
+    float fragmentationAmount;
+    float redshiftStrength;
+    float timeSlowingStrength;
+    float responseStrength;
+    uint debugMode;
+    uint generation;
+    uint padding;
 };
 
 struct ShaderRenderSettings {

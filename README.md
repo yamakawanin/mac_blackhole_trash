@@ -7,10 +7,10 @@ Schwarzschild geodesic tracer, disk crossings, relativistic disk lighting,
 weak-field handoff, and procedural sky. It is not merely “inspired by” that
 renderer; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-> Screenshot status: real source/Metal captures have not yet been produced.
-> Reproducible instructions are in
-> `Documentation/ShaderComparisons/README.md`; no placeholder is presented as
-> a real capture.
+> A real Release/Metal readback of the aligned cursor lensing diagnostic is in
+> `Documentation/ShaderComparisons/metal-cursor-optics-aligned.png`.
+> Reproducible capture and future Ghostty comparison instructions are in
+> `Documentation/ShaderComparisons/README.md`.
 
 ## Build
 
@@ -79,6 +79,8 @@ icons retain release angular momentum, stretch radially, compress tangentially,
 break into icon-textured fragments and fine particles, redshift, slow, and
 vanish at the horizon. This pass starts only after `FileManager.trashItem`
 succeeds; failures rebound and retain their filesystem error.
+Fine matter uses a GPU compute pass with softened inverse-square gravity and
+bounded semi-implicit substeps rather than a fixed spiral tween.
 
 The actual macOS pointer and Finder drag artwork are composed by macOS and are
 never hidden, moved, replaced, or claimed as app-rendered content. Live Desktop
@@ -119,8 +121,9 @@ position**; each display stores its own center. The diagnostics option reports
 frame timing and actual local resource counts.
 
 The Swift and Metal targets plus the unit suite are build-verified locally.
-Hardware screenshots are stored only when captured from a real run; no
-visual-equivalence or frame-budget claim is inferred from compilation.
+The stored cursor-optics frame is a real final-drawable readback; it verifies
+the optical deformation path, but does not by itself claim pixel equivalence
+with Ghostty or a particular frame budget.
 
 ## Troubleshooting
 
