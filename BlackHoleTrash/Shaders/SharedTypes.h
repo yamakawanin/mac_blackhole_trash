@@ -55,6 +55,34 @@ struct CaptureUniforms {
     uint proceduralActive;
 };
 
+struct CursorDelaySample {
+    float4 positionAndVisibility;
+};
+
+struct CursorOpticsUniforms {
+    float2 textureSizePixels;
+    float2 hotspotPixels;
+    float2 directCursorPosition;
+    float directSuppressionRadiusPixels;
+    float maximumDelay;
+    float intensity;
+    uint sampleCount;
+    uint enabled;
+    uint2 padding;
+};
+
+struct FileAbsorptionUniforms {
+    float2 sourcePosition;
+    float2 inheritedVelocity;
+    float progress;
+    uint itemCount;
+    uint fragmentsPerItem;
+    uint fineParticleCount;
+    uint phase;
+    uint reduceMotion;
+    uint2 padding;
+};
+
 struct ShaderRenderSettings {
     float holeRadius;
     float lensDepth;

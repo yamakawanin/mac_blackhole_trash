@@ -102,6 +102,20 @@ final class BlackHoleWindowController: NSObject {
         diagnosticsView.isHidden = !appState.rendererSettings.diagnosticsEnabled
         overlay.contentView?.addSubview(diagnosticsView)
         guard let renderer = MetalRenderer(view: metalView) else { return nil }
+        renderer.cursorPositionProvider = { [weak overlay, weak metalView] in
+            guard let overlay, let metalView, let contentView = overlay.contentView
+            else { return nil }
+            let overlayPoint = overlay.convertPoint(
+                fromScreen: NSEvent.mouseLocation
+            )
+            let point = metalView.convert(overlayPoint, from: contentView)
+            guard metalView.bounds.insetBy(dx: -64, dy: -64).contains(point)
+            else { return nil }
+            return CGPoint(
+                x: point.x / max(metalView.bounds.width, 1),
+                y: 1 - point.y / max(metalView.bounds.height, 1)
+            )
+        }
         renderer.proceduralBackgroundEnabled =
             appState.backgroundMode == .proceduralStars
         guard let metalDevice = metalView.device else { return nil }
@@ -211,6 +225,13 @@ final class BlackHoleWindowController: NSObject {
                 !appState.rendererSettings.diagnosticsEnabled
             resizeActiveBounds(for: display)
             updateDrawableScale(for: display)
+            if appState.rendererSettings.cursorAfterimageEnabled,
+               appState.displayMode != .duringDrag {
+                display.metalView.preferredFramesPerSecond = min(
+                    max(display.screen.maximumFramesPerSecond, 60),
+                    120
+                )
+            }
         }
     }
 
@@ -427,6 +448,25 @@ final class BlackHoleWindowController: NSObject {
             $0.renderer.resetTemporalHistory()
             $0.renderer.loadProxyIcons(proxies)
             $0.renderer.consumption = consumption.event
+            let bounds = $0.metalView.bounds
+            let sample = $0.renderer.interaction
+            let source = SIMD2<Float>(
+                Float(sample.current.x / max(bounds.width, 1)),
+                Float(1 - sample.current.y / max(bounds.height, 1))
+            )
+            let velocity = SIMD2<Float>(
+                Float(sample.velocity.dx / max(bounds.width, 1)),
+                Float(-sample.velocity.dy / max(bounds.height, 1))
+            )
+            if let event = consumption.event {
+                $0.renderer.fileAbsorption = FileAbsorptionEvent(
+                    startTime: event.startTime,
+                    itemCount: totalCount,
+                    sourcePosition: source,
+                    inheritedVelocity: velocity,
+                    duration: event.duration
+                )
+            }
             $0.metalView.isPaused = false
             let maximum = $0.screen.maximumFramesPerSecond
             $0.metalView.preferredFramesPerSecond =
@@ -436,6 +476,7 @@ final class BlackHoleWindowController: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.08) { [weak self] in
             self?.displays.forEach {
                 $0.renderer.consumption = nil
+                $0.renderer.fileAbsorption = nil
                 $0.renderer.clearProxyIcons()
                 $0.metalView.preferredFramesPerSecond = 30
                 $0.metalView.isPaused =

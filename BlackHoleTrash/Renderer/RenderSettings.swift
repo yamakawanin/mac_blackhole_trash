@@ -43,7 +43,7 @@ struct RenderSettings: Codable, Equatable {
     var geodesicSteps: UInt32 = 48
     var internalRenderScale: Float = 1
     var cursorAfterimageEnabled = true
-    var cursorAfterimageIntensity: Float = 0.26
+    var cursorAfterimageIntensity: Float = 0.72
     var diagnosticsEnabled = false
 
     mutating func apply(_ preset: AppearancePreset) {

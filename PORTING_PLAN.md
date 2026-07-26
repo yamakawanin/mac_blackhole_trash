@@ -90,10 +90,12 @@ denominators are guarded.
 ### Background and unified scene
 
 Ghostty's `iChannel0` terminal texture becomes `unifiedSceneTexture`.
-Procedural stars or the latest fallback/captured background are assembled
-first with file proxies, cursor afterimages, trails, and lensable particles.
-The expensive port samples this single texture. No proxy pass is composited
-over the event horizon afterward.
+Procedural stars or the latest captured background are assembled first with
+failure/ejection proxies. The optical cursor remains a separate texture source:
+`blackHoleFragment` evaluates the same escaped-ray source coordinate and uses
+path travel delay to select one of 64 interpolated history buckets. Successful
+file matter is a deliberate post-lensing physical pass so it can approach and
+cross the rendered horizon without becoming part of the captured desktop.
 
 ScreenCaptureKit is optional. When unavailable or denied, the scene label and
 documentation state that only application-rendered/fallback content is lensed.
@@ -147,8 +149,9 @@ or collapse. No filesystem work occurs in the draw loop.
 - Lissajous terminal drift → stored per-display desktop position plus subtle
   mass-driven idle motion.
 - `iChannel0` terminal content → unified local scene texture.
-- Ghostty cursor uniforms → event-driven `InteractionUniforms` driving only an
-  application-owned arrow afterimage.
+- Ghostty cursor uniforms → OS pointer polling plus a bounded two-second
+  `CursorHistoryManager`; the app-owned arrow texture is sampled only through
+  the geodesic result and never replaces the real pointer.
 - Shader constants and recompilation → live `RenderSettings` uniform data.
 - Ghostty reload/tuner scripts → app Settings and presets.
 - Work-area shield → local influence falloff and transparent active bounds.
@@ -166,7 +169,7 @@ or collapse. No filesystem work occurs in the draw loop.
 | `iCurrentCursor` | `InteractionUniforms.currentPosition` |
 | `iPreviousCursor` | `InteractionUniforms.previousPosition` |
 | `iTimeCursorChange` | `InteractionUniforms.stateChangeTime` |
-| `iCurrentCursorColor` | `CursorEffectUniforms.tint`, afterimage only |
+| `iCurrentCursorColor` | Removed; optical cursor retains the OS arrow texture |
 | `iPreviousCursorColor` | Removed; no Ghostty token channel |
 | `TOKEN_LEVEL` | `FrameUniforms.normalizedTrashMass` |
 | `HOLE_RADIUS` | `RenderSettings.holeRadius` |

@@ -42,6 +42,18 @@ struct CaptureUniforms {
     var proceduralActive: UInt32 = 1
 }
 
+struct CursorOpticsUniforms {
+    var textureSizePixels = SIMD2<Float>(64, 64)
+    var hotspotPixels = SIMD2<Float>(4, 4)
+    var directCursorPosition = SIMD2<Float>(-10, -10)
+    var directSuppressionRadiusPixels: Float = 18
+    var maximumDelay: Float = 1.6
+    var intensity: Float = 0.26
+    var sampleCount: UInt32 = UInt32(CursorOpticsState.delayBucketCount)
+    var enabled: UInt32 = 1
+    var padding = SIMD2<UInt32>(repeating: 0)
+}
+
 struct ShaderRenderSettings {
     var holeRadius: Float
     var lensDepth: Float

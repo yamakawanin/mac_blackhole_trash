@@ -50,9 +50,9 @@ Right-click the black hole to open **Settings…**, change its display mode,
 unlock its position, or empty Trash. Settings begins with a **Language / 语言**
 picker; choosing English or 简体中文 updates the app controls immediately.
 Disabling position locking makes the transparent target draggable without
-adding a visible border or ring. Move the pointer across the black hole to
-update its app-owned cursor echo; pointer hover does not resize the black hole
-or change lens strength.
+adding a visible border or ring. Move the pointer across the black hole to see
+delayed primary and higher-order optical images. These images use the same
+geodesic source coordinate as the desktop and do not resize the black hole.
 
 For real-desktop lensing, open Settings → Permissions and select **Live
 Desktop**, then approve the explanation and macOS Screen Recording request.
@@ -66,11 +66,19 @@ right-click menu.
 
 ## Unified gravitational field
 
-The procedural background, selected image or opt-in live desktop, successful
-drop proxies, failed-item ejection proxies, and app-owned arrow afterimage are
-assembled into one local HDR scene texture. The ported
-geodesic/lensing/horizon pass samples that texture, so those elements share one
-centre, mass, influence falloff, critical region, and horizon occlusion.
+The procedural background, selected image, opt-in live desktop, and
+failed-item ejection proxies are assembled into one local HDR scene texture.
+The optical cursor is intentionally a separate source: the geodesic pass uses
+its own source coordinate, path order and excess travel time to sample a fixed
+64-bucket, two-second cursor history. This avoids drawing an ordinary duplicate
+under the real pointer while still producing delayed primary and higher-order
+images close to the photon ring.
+
+Successful file moves enter a separate post-lensing matter pass. Cached file
+icons retain release angular momentum, stretch radially, compress tangentially,
+break into icon-textured fragments and fine particles, redshift, slow, and
+vanish at the horizon. This pass starts only after `FileManager.trashItem`
+succeeds; failures rebound and retain their filesystem error.
 
 The actual macOS pointer and Finder drag artwork are composed by macOS and are
 never hidden, moved, replaced, or claimed as app-rendered content. Live Desktop
@@ -110,8 +118,9 @@ The black hole can be repositioned after disabling **Lock black-hole
 position**; each display stores its own center. The diagnostics option reports
 frame timing and actual local resource counts.
 
-Real source-versus-port screenshots and hardware performance profiling are
-still not available, so no visual-equivalence or frame-budget claim is made.
+The Swift and Metal targets plus the unit suite are build-verified locally.
+Hardware screenshots are stored only when captured from a real run; no
+visual-equivalence or frame-budget claim is inferred from compilation.
 
 ## Troubleshooting
 

@@ -26,7 +26,7 @@ struct SettingsView: View {
                     ForEach(QualityPreset.allCases) { Text($0.title).tag($0) }
                 }
                 Toggle(
-                    t("Cursor Gravitational Afterimage", "鼠标引力残影"),
+                    t("Cursor Gravitational Optics", "鼠标引力透镜像"),
                     isOn: setting(\.cursorAfterimageEnabled)
                 )
                 Toggle(
@@ -46,13 +46,13 @@ struct SettingsView: View {
                         "解除锁定后，可拖动黑洞到新位置。"
                      )
                      : t(
-                        "Drag the visible yellow ring; the position is saved per display.",
-                        "拖动可见黄圈即可移动；位置会按显示器分别保存。"
+                        "Drag the black hole itself; no positioning ring is shown.",
+                        "直接拖动黑洞本身；不会显示定位黄圈。"
                      ))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                LabeledContent(t("Afterimage intensity", "残影强度")) {
-                    Slider(value: setting(\.cursorAfterimageIntensity), in: 0...0.35)
+                LabeledContent(t("Optical-image intensity", "透镜像强度")) {
+                    Slider(value: setting(\.cursorAfterimageIntensity), in: 0...1)
                         .frame(width: 230)
                 }
                 Divider()
@@ -145,8 +145,8 @@ struct SettingsView: View {
                     }
                 }
                 Text(t(
-                    "When enabled, ScreenCaptureKit supplies real desktop pixels to the same unified geodesic pass used by proxies and cursor echoes. Capture remains local and in memory.",
-                    "启用后，ScreenCaptureKit 会把真实桌面像素送入与文件代理、鼠标残影相同的统一测地线渲染。捕获只在本机内存中处理。"
+                    "When enabled, ScreenCaptureKit supplies real desktop pixels to the geodesic pass. The system cursor stays separate while its optical images use the same ray result. Capture remains local and in memory.",
+                    "启用后，ScreenCaptureKit 会把真实桌面像素送入测地线渲染。系统鼠标保持独立，其透镜像使用同一条光线路径；捕获只在本机内存中处理。"
                 ))
                     .foregroundStyle(.secondary)
                 Text(t(

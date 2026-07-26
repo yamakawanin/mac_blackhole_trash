@@ -97,8 +97,10 @@ final class RenderingSanityTests: XCTestCase {
         )
 
         XCTAssertTrue(scene.contains("proxyIconTexture"))
-        XCTAssertTrue(scene.contains("cursorMaskTexture"))
+        XCTAssertFalse(scene.contains("cursorTexture"))
         XCTAssertTrue(lens.contains("unifiedSceneTexture.sample"))
+        XCTAssertTrue(lens.contains("bhSampleOpticalCursor"))
+        XCTAssertTrue(lens.contains("cursorTexture"))
         XCTAssertFalse(lens.contains("proxyIconTexture"))
     }
 }

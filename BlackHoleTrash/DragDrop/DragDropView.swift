@@ -18,6 +18,7 @@ final class DragDropView: NSView {
         }
     }
     private let validator = DropValidator()
+    private let dragVelocityTracker = DragVelocityTracker()
     private var trackingAreaReference: NSTrackingArea?
     private var movementStarted = false
 
@@ -113,6 +114,7 @@ final class DragDropView: NSView {
         pointerTracker?.cancel()
         onInteractionChanged?()
         appState?.windowController?.setDragOverlayVisible(false)
+        dragVelocityTracker.reset()
     }
 
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
@@ -199,6 +201,7 @@ final class DragDropView: NSView {
     override func concludeDragOperation(_ sender: NSDraggingInfo?) {
         pointerTracker?.cancel()
         onInteractionChanged?()
+        dragVelocityTracker.reset()
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -287,7 +290,12 @@ final class DragDropView: NSView {
     }
 
     private func updateDrag(_ sender: NSDraggingInfo) {
-        updatePointer(location: convert(sender.draggingLocation, from: nil), external: true)
+        let location = convert(sender.draggingLocation, from: nil)
+        dragVelocityTracker.record(
+            location,
+            at: ProcessInfo.processInfo.systemUptime
+        )
+        updatePointer(location: location, external: true)
     }
 
     private func updatePointer(location: CGPoint, external: Bool) {

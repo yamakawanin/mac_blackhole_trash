@@ -4,6 +4,7 @@
 DerivedData/
 xcuserdata/
 *.xcuserstate
+*.profraw
 .build/
 .swiftpm/
 

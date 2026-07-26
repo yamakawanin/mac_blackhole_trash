@@ -75,6 +75,10 @@ struct BHTraceResult {
     float3 direction;
     float3 emission;
     float transmittance;
+    float minimumRadius;
+    float accumulatedAngle;
+    float travelDistance;
+    uint stepCount;
     bool captured;
 };
 
@@ -147,6 +151,10 @@ static BHTraceResult bhTraceGeodesic(
     float3 emission = 0.0;
     float transmittance = 1.0;
     bool captured = false;
+    float minimumRadius = length(x);
+    float accumulatedAngle = 0.0;
+    float travelDistance = 0.0;
+    uint stepCount = 0;
     float previousSide = dot(x, diskNormal);
     float3 previous = x;
     uint limit = min(settings.geodesicSteps, kMaximumGeodesicSteps);
@@ -158,11 +166,21 @@ static BHTraceResult bhTraceGeodesic(
         if (x.z < -cameraZ && v.z < 0.0) break;
         if (r2 > 4.0 * cameraZ * cameraZ) break;
         float radius = sqrt(max(r2, 1e-8));
+        minimumRadius = min(minimumRadius, radius);
         float dt = clamp(0.16 * radius, 0.03, 1.5);
         v += bhAcceleration(x, h2) * (0.5 * dt);
         x += v * dt;
         v += bhAcceleration(x, h2) * (0.5 * dt);
         if (!all(isfinite(x)) || !all(isfinite(v))) { captured = true; break; }
+        float3 segment = x - previous;
+        travelDistance += length(segment);
+        float previousPhi = atan2(previous.y, previous.x);
+        float currentPhi = atan2(x.y, x.x);
+        float deltaPhi = currentPhi - previousPhi;
+        if (deltaPhi > kPi) deltaPhi -= 2.0 * kPi;
+        if (deltaPhi < -kPi) deltaPhi += 2.0 * kPi;
+        accumulatedAngle += abs(deltaPhi);
+        stepCount = step + 1;
 
         float side = dot(x, diskNormal);
         if (side * previousSide < 0.0 && transmittance > 0.02) {
@@ -175,14 +193,72 @@ static BHTraceResult bhTraceGeodesic(
         previous = x;
     }
     if (!captured && dot(x, x) < 4.0) captured = true;
-    return BHTraceResult{x, bhSafeNormalize(v), emission, transmittance, captured};
+    return BHTraceResult{
+        x, bhSafeNormalize(v), emission, transmittance,
+        minimumRadius, accumulatedAngle, travelDistance, stepCount, captured
+    };
+}
+
+static float4 bhSampleOpticalCursor(
+    float2 sourceUV,
+    float2 displayUV,
+    float travelDelay,
+    float pathOrder,
+    constant FrameUniforms &frame,
+    constant CursorDelaySample *cursorSamples,
+    constant CursorOpticsUniforms &cursorOptics,
+    texture2d<half> cursorTexture
+) {
+    if (cursorOptics.enabled == 0 || cursorOptics.sampleCount == 0 ||
+        any(sourceUV < 0.0) || any(sourceUV > 1.0)) {
+        return 0.0;
+    }
+    float directDistance = length(
+        (displayUV - cursorOptics.directCursorPosition) * frame.resolution
+    );
+    if (directDistance < cursorOptics.directSuppressionRadiusPixels) {
+        return 0.0;
+    }
+
+    float normalizedDelay = saturate(
+        travelDelay / max(cursorOptics.maximumDelay, 1e-4)
+    );
+    uint index = min(
+        uint(round(normalizedDelay * float(cursorOptics.sampleCount - 1))),
+        cursorOptics.sampleCount - 1
+    );
+    float4 delayed = cursorSamples[index].positionAndVisibility;
+    if (delayed.w <= 0.0) return 0.0;
+
+    float2 cursorSizeUV = cursorOptics.textureSizePixels /
+        max(frame.resolution, float2(1.0));
+    float2 cursorOrigin = delayed.xy -
+        cursorOptics.hotspotPixels / max(frame.resolution, float2(1.0));
+    float2 cursorUV = (sourceUV - cursorOrigin) /
+        max(cursorSizeUV, float2(1e-5));
+    if (any(cursorUV < 0.0) || any(cursorUV > 1.0)) return 0.0;
+
+    constexpr sampler cursorSampler(
+        coord::normalized,
+        address::clamp_to_zero,
+        filter::linear
+    );
+    float4 cursor = float4(cursorTexture.sample(cursorSampler, cursorUV));
+    float orderAttenuation = exp(-0.82 * max(pathOrder, 0.0));
+    float delayAttenuation = exp(-0.32 * normalizedDelay);
+    cursor.a *= cursorOptics.intensity * orderAttenuation * delayAttenuation;
+    cursor.rgb *= cursorOptics.intensity * orderAttenuation * delayAttenuation;
+    return cursor;
 }
 
 fragment half4 blackHoleFragment(
     RasterData in [[stage_in]],
     constant FrameUniforms &frame [[buffer(0)]],
     constant ShaderRenderSettings &settings [[buffer(1)]],
-    texture2d<half> unifiedSceneTexture [[texture(0)]]
+    constant CursorDelaySample *cursorSamples [[buffer(2)]],
+    constant CursorOpticsUniforms &cursorOptics [[buffer(3)]],
+    texture2d<half> unifiedSceneTexture [[texture(0)]],
+    texture2d<half> cursorTexture [[texture(1)]]
 ) {
     constexpr sampler sceneSampler(coord::normalized, address::clamp_to_edge, filter::linear);
     const float2 jitterPattern[4] = {
@@ -229,12 +305,22 @@ fragment half4 blackHoleFragment(
             lensed[channel] = sampleValue[channel];
             alpha = max(alpha, sampleValue.a);
         }
-        return half4(half3(lensed * alpha), half(alpha));
+        float2 cursorSampleUV = center +
+            (p - direction * deflection) / float2(aspect, 1.0);
+        float4 opticalCursor = bhSampleOpticalCursor(
+            cursorSampleUV, uv, deflection * 0.35, 0.0,
+            frame, cursorSamples, cursorOptics, cursorTexture
+        );
+        float3 colour = lensed * alpha;
+        colour = colour * (1.0 - opticalCursor.a) + opticalCursor.rgb;
+        alpha = max(alpha, opticalCursor.a);
+        return half4(half3(colour), half(alpha));
     }
 
     BHTraceResult trace = bhTraceGeodesic(impact, cameraZ, frame, settings);
     float3 background = 0.0;
     float backgroundAlpha = 0.0;
+    float2 sourceUV = float2(-10.0);
     if (!trace.captured) {
         float3 direction = trace.direction;
         if (direction.z < -0.05) {
@@ -246,6 +332,8 @@ fragment half4 blackHoleFragment(
             float2 sampleUV = bhMirrorUV(
                 center + (p + (displaced - p) * influence) / float2(aspect, 1.0)
             );
+            sourceUV = center +
+                (p + (displaced - p) * influence) / float2(aspect, 1.0);
             float4 sampled = float4(unifiedSceneTexture.sample(sceneSampler, sampleUV));
             float toward = smoothstep(0.05, 0.35, -direction.z);
             background = sampled.rgb * toward;
@@ -267,6 +355,17 @@ fragment half4 blackHoleFragment(
     float3 colour = background * trace.transmittance + disk;
     float alpha = saturate(max(backgroundAlpha * trace.transmittance,
                               max(colour.x, max(colour.y, colour.z))));
+    if (!trace.captured) {
+        float excessDistance = max(trace.travelDistance - 2.0 * cameraZ, 0.0);
+        float pathOrder = floor(trace.accumulatedAngle / kPi);
+        float travelDelay = excessDistance * 0.025 + pathOrder * 0.12;
+        float4 opticalCursor = bhSampleOpticalCursor(
+            sourceUV, uv, travelDelay, pathOrder,
+            frame, cursorSamples, cursorOptics, cursorTexture
+        );
+        colour = colour * (1.0 - opticalCursor.a) + opticalCursor.rgb;
+        alpha = max(alpha, opticalCursor.a);
+    }
     if (trace.captured && all(trace.emission < float3(1e-5))) {
         // Event horizon occludes every unified-scene element.
         colour = 0.0;
