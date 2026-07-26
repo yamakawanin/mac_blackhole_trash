@@ -1,0 +1,14 @@
+.DS_Store
+
+# Xcode and Swift local state
+DerivedData/
+xcuserdata/
+*.xcuserstate
+.build/
+.swiftpm/
+
+# Generated local release artifact
+dist/
+
+# Read-only upstream reference checkout; it retains its own Git history.
+ghostty-blackhole/

@@ -1,0 +1,830 @@
+import MetalKit
+import QuartzCore
+
+struct RendererDiagnostics: Sendable {
+    var fps: Double = 0
+    var cpuMilliseconds: Double = 0
+    var gpuMilliseconds: Double = 0
+    var activeResolution = CGSize.zero
+    var bloomResolution = CGSize.zero
+    var geodesicSteps: UInt32 = 0
+    var particleCount: UInt32 = 0
+    var proxyCount = 0
+    var cursorInstances = 0
+    var normalizedMass: Float = 0
+    var quality = ""
+}
+
+private final class GPUFrameTimingStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var milliseconds: Double = 0
+
+    func record(_ commandBuffer: MTLCommandBuffer) {
+        let duration = commandBuffer.gpuEndTime - commandBuffer.gpuStartTime
+        guard duration.isFinite, duration > 0 else { return }
+        lock.withLock { milliseconds = duration * 1000 }
+    }
+
+    func latest() -> Double {
+        lock.withLock { milliseconds }
+    }
+}
+
+@MainActor
+final class MetalRenderer: NSObject, MTKViewDelegate {
+    private let device: MTLDevice
+    private let commandQueue: MTLCommandQueue
+    private let scenePipeline: MTLRenderPipelineState
+    private let blackHolePipeline: MTLRenderPipelineState
+    private let bloomExtractPipeline: MTLRenderPipelineState
+    private let bloomBlurPipeline: MTLRenderPipelineState
+    private let temporalPipeline: MTLRenderPipelineState
+    private let compositePipeline: MTLRenderPipelineState
+    private let particleUpdatePipeline: MTLComputePipelineState
+    private let particleRenderPipeline: MTLRenderPipelineState
+
+    private var sceneTexture: MTLTexture?
+    private var hdrTexture: MTLTexture?
+    private var bloomTextureA: MTLTexture?
+    private var bloomTextureB: MTLTexture?
+    private var resolvedTexture: MTLTexture?
+    private var historyTexture: MTLTexture?
+    private var particleBuffer: MTLBuffer?
+    private var allocatedParticleCapacity = 0
+    private var lastDrawableSize = CGSize.zero
+    private var startTime = ProcessInfo.processInfo.systemUptime
+    private var previousTime = ProcessInfo.processInfo.systemUptime
+    private var diagnosticsEpoch = ProcessInfo.processInfo.systemUptime
+    private var diagnosticsFrames = 0
+    private var frameIndex: UInt32 = 0
+    private var historyValid = false
+    private var lastSettings = RenderSettings()
+    private let gpuTiming = GPUFrameTimingStore()
+    private var pressureFrames = 0
+    private var adaptivePressure = 0
+    private var displayedMass: Float = 0
+
+    var normalizedMass: Float = 0
+    var settings = RenderSettings() {
+        didSet {
+            if settings != oldValue { resetTemporalHistory() }
+        }
+    }
+    var interaction = PointerSample()
+    var consumption: ConsumptionEvent?
+    var ejection: EjectionEvent?
+    var collapseStart: TimeInterval?
+    var burstStart: TimeInterval?
+    var reduceMotion = false
+    var captureTextureProvider: (() -> MTLTexture?)?
+    var captureUVRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    var proceduralBackgroundEnabled = true
+    private var selectedImageTexture: MTLTexture?
+    private var proxyIconTexture: MTLTexture?
+    private var cursorMaskTexture: MTLTexture?
+    var onDiagnostics: ((RendererDiagnostics) -> Void)?
+    private(set) var temporalHistoryGeneration: UInt64 = 0
+
+    init?(view: MTKView) {
+        guard let device = view.device ?? MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue(),
+              let library = device.makeDefaultLibrary(),
+              let vertex = library.makeFunction(name: "fullScreenVertex"),
+              let sceneFragment = library.makeFunction(name: "sceneAssemblyFragment"),
+              let blackHoleFragment = library.makeFunction(name: "blackHoleFragment"),
+              let bloomExtract = library.makeFunction(name: "bloomExtractFragment"),
+              let bloomBlur = library.makeFunction(name: "bloomBlurFragment"),
+              let temporal = library.makeFunction(name: "temporalAAFragment"),
+              let composite = library.makeFunction(name: "transparentCompositeFragment"),
+              let particleUpdate = library.makeFunction(name: "particleUpdateKernel"),
+              let particleVertex = library.makeFunction(name: "particleVertex"),
+              let particleFragment = library.makeFunction(name: "particleFragment")
+        else { return nil }
+        self.device = device
+        commandQueue = queue
+
+        func makeRenderPipeline(
+            fragment: MTLFunction,
+            format: MTLPixelFormat,
+            blending: Bool = false
+        ) -> MTLRenderPipelineState? {
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = vertex
+            descriptor.fragmentFunction = fragment
+            descriptor.colorAttachments[0].pixelFormat = format
+            if blending {
+                descriptor.colorAttachments[0].isBlendingEnabled = true
+                descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+                descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+                descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+                descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            }
+            return try? device.makeRenderPipelineState(descriptor: descriptor)
+        }
+
+        guard let scenePipeline = makeRenderPipeline(
+                  fragment: sceneFragment, format: .rgba16Float
+              ),
+              let blackHolePipeline = makeRenderPipeline(
+                  fragment: blackHoleFragment, format: .rgba16Float
+              ),
+              let bloomExtractPipeline = makeRenderPipeline(
+                  fragment: bloomExtract, format: .rgba16Float
+              ),
+              let bloomBlurPipeline = makeRenderPipeline(
+                  fragment: bloomBlur, format: .rgba16Float
+              ),
+              let temporalPipeline = makeRenderPipeline(
+                  fragment: temporal, format: .rgba16Float
+              ),
+              let compositePipeline = makeRenderPipeline(
+                  fragment: composite,
+                  format: .bgra8Unorm_srgb,
+                  blending: true
+              )
+        else { return nil }
+        self.scenePipeline = scenePipeline
+        self.blackHolePipeline = blackHolePipeline
+        self.bloomExtractPipeline = bloomExtractPipeline
+        self.bloomBlurPipeline = bloomBlurPipeline
+        self.temporalPipeline = temporalPipeline
+        self.compositePipeline = compositePipeline
+
+        guard let computePipeline = try? device.makeComputePipelineState(
+            function: particleUpdate
+        ) else { return nil }
+        particleUpdatePipeline = computePipeline
+
+        let particleDescriptor = MTLRenderPipelineDescriptor()
+        particleDescriptor.vertexFunction = particleVertex
+        particleDescriptor.fragmentFunction = particleFragment
+        particleDescriptor.colorAttachments[0].pixelFormat = .rgba16Float
+        particleDescriptor.colorAttachments[0].isBlendingEnabled = true
+        particleDescriptor.colorAttachments[0].rgbBlendOperation = .add
+        particleDescriptor.colorAttachments[0].alphaBlendOperation = .add
+        particleDescriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+        particleDescriptor.colorAttachments[0].destinationRGBBlendFactor = .one
+        particleDescriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+        particleDescriptor.colorAttachments[0].destinationAlphaBlendFactor = .one
+        guard let particlePipeline = try? device.makeRenderPipelineState(
+            descriptor: particleDescriptor
+        ) else { return nil }
+        particleRenderPipeline = particlePipeline
+
+        super.init()
+        cursorMaskTexture = makeCursorMaskTexture()
+        view.device = device
+        view.delegate = self
+        view.colorPixelFormat = .bgra8Unorm_srgb
+        view.framebufferOnly = false
+        view.clearColor = MTLClearColorMake(0, 0, 0, 0)
+        view.isPaused = false
+        view.enableSetNeedsDisplay = false
+        view.preferredFramesPerSecond = 30
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        allocateTextures(size: size)
+        resetTemporalHistory()
+    }
+
+    func resetTemporalHistory() {
+        temporalHistoryGeneration &+= 1
+        historyValid = false
+    }
+
+    func draw(in view: MTKView) {
+        let cpuStart = ProcessInfo.processInfo.systemUptime
+        guard view.drawableSize.width > 1, view.drawableSize.height > 1,
+              let drawable = view.currentDrawable,
+              let finalPass = view.currentRenderPassDescriptor,
+              let commandBuffer = commandQueue.makeCommandBuffer()
+        else { return }
+        updateAdaptivePressure(view: view)
+        if sceneTexture == nil || lastDrawableSize != view.drawableSize {
+            allocateTextures(size: view.drawableSize)
+        }
+        guard let sceneTexture,
+              let hdrTexture,
+              let bloomTextureA,
+              let bloomTextureB,
+              let resolvedTexture,
+              let historyTexture
+        else { return }
+        ensureParticleBuffer()
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let collapse = collapseProgress(now: now)
+        let burst = burstProgress(now: now)
+        let delta = Float(min(max(now - previousTime, 0), 0.1))
+        displayedMass += (normalizedMass - displayedMass) * min(delta * 2.8, 1)
+        let particleCount = effectiveParticleCount()
+        let idlePixels = 3 * displayedMass
+        let centre = SIMD2<Float>(
+            0.5 + sin(Float(now - startTime) * 0.71) *
+                idlePixels / Float(max(view.drawableSize.width, 1)),
+            0.5 + cos(Float(now - startTime) * 0.59) *
+                idlePixels / Float(max(view.drawableSize.height, 1))
+        )
+        var frame = FrameUniforms(
+            resolution: SIMD2(Float(view.drawableSize.width), Float(view.drawableSize.height)),
+            time: Float(now - startTime),
+            deltaTime: Float(min(now - previousTime, 0.1)),
+            frameIndex: frameIndex,
+            normalizedTrashMass: displayedMass,
+            consumptionProgress: consumption?.progress ?? -1,
+            collapseProgress: collapse,
+            reduceMotion: reduceMotion ? 1 : 0,
+            historyValid: historyValid ? 1 : 0,
+            particleBurst: reduceMotion ? 0 : particleBurst(burst: burst),
+            padding: particleCount,
+            proxyCount: UInt32(
+                consumption?.detailedItemCount ?? ejection?.detailedItemCount ?? 0
+            ),
+            totalDropCount: UInt32(
+                consumption?.totalItemCount ?? ejection?.itemCount ?? 0
+            ),
+            blackHoleCenter: centre,
+            interactionInfluence: Float(interaction.influence),
+            ejectionProgress: ejection?.progress ?? -1
+        )
+        previousTime = now
+        frameIndex &+= 1
+        var pointer = makeInteractionUniforms(viewSize: view.drawableSize)
+        var shaderSettings = ShaderRenderSettings(settings)
+        shaderSettings.holeRadius *= Float(
+            600 / max(view.bounds.height, 1)
+        )
+        if adaptivePressure >= 1 {
+            shaderSettings.bloomRadius *= 0.65
+        }
+        if adaptivePressure >= 4 {
+            shaderSettings.geodesicSteps = max(
+                16,
+                shaderSettings.geodesicSteps - UInt32((adaptivePressure - 3) * 8)
+            )
+        }
+        let capturedTexture = captureTextureProvider?()
+        var capture = CaptureUniforms(
+            uvOrigin: SIMD2(Float(captureUVRect.minX), Float(captureUVRect.minY)),
+            uvSize: SIMD2(Float(captureUVRect.width), Float(captureUVRect.height)),
+            isActive: capturedTexture == nil ? 0 : 1,
+            imageActive: selectedImageTexture == nil ? 0 : 1,
+            proxyIconsActive: proxyIconTexture == nil ? 0 : 1,
+            proceduralActive: proceduralBackgroundEnabled ? 1 : 0
+        )
+
+        encodeScene(
+            commandBuffer,
+            target: sceneTexture,
+            frame: &frame,
+            pointer: &pointer,
+            settings: &shaderSettings,
+            capture: &capture,
+            capturedTexture: capturedTexture
+        )
+        encodeBlackHole(
+            commandBuffer,
+            target: hdrTexture,
+            scene: sceneTexture,
+            frame: &frame,
+            settings: &shaderSettings
+        )
+        encodeParticles(
+            commandBuffer,
+            target: hdrTexture,
+            frame: &frame,
+            count: Int(particleCount)
+        )
+        encodeBloom(
+            commandBuffer,
+            hdr: hdrTexture,
+            first: bloomTextureA,
+            second: bloomTextureB,
+            settings: &shaderSettings
+        )
+        encodeTemporalAA(
+            commandBuffer,
+            current: hdrTexture,
+            bloom: bloomTextureA,
+            history: historyTexture,
+            target: resolvedTexture,
+            frame: &frame,
+            settings: &shaderSettings
+        )
+        if let blit = commandBuffer.makeBlitCommandEncoder() {
+            blit.copy(
+                from: resolvedTexture,
+                sourceSlice: 0,
+                sourceLevel: 0,
+                sourceOrigin: .init(x: 0, y: 0, z: 0),
+                sourceSize: .init(
+                    width: resolvedTexture.width,
+                    height: resolvedTexture.height,
+                    depth: 1
+                ),
+                to: historyTexture,
+                destinationSlice: 0,
+                destinationLevel: 0,
+                destinationOrigin: .init(x: 0, y: 0, z: 0)
+            )
+            blit.endEncoding()
+        }
+        historyValid = true
+        encodeComposite(
+            commandBuffer,
+            pass: finalPass,
+            source: resolvedTexture
+        )
+
+        commandBuffer.present(drawable)
+        let timingStore = gpuTiming
+        commandBuffer.addCompletedHandler { completed in
+            timingStore.record(completed)
+        }
+        commandBuffer.commit()
+        publishDiagnostics(
+            cpuStart: cpuStart,
+            now: now,
+            bloomSize: CGSize(width: bloomTextureA.width, height: bloomTextureA.height),
+            particleCount: particleCount
+        )
+        lastSettings = settings
+    }
+
+    private func encodeScene(
+        _ buffer: MTLCommandBuffer,
+        target: MTLTexture,
+        frame: inout FrameUniforms,
+        pointer: inout InteractionUniforms,
+        settings: inout ShaderRenderSettings,
+        capture: inout CaptureUniforms,
+        capturedTexture: MTLTexture?
+    ) {
+        let pass = renderPass(target: target, clear: true)
+        guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+        encoder.label = "Unified local scene assembly"
+        encoder.setRenderPipelineState(scenePipeline)
+        encoder.setFragmentBytes(&frame, length: MemoryLayout<FrameUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&pointer, length: MemoryLayout<InteractionUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&settings, length: MemoryLayout<ShaderRenderSettings>.stride, index: 2)
+        encoder.setFragmentBytes(&capture, length: MemoryLayout<CaptureUniforms>.stride, index: 3)
+        if let capturedTexture { encoder.setFragmentTexture(capturedTexture, index: 0) }
+        if let selectedImageTexture {
+            encoder.setFragmentTexture(selectedImageTexture, index: 1)
+        }
+        if let proxyIconTexture {
+            encoder.setFragmentTexture(proxyIconTexture, index: 2)
+        }
+        if let cursorMaskTexture {
+            encoder.setFragmentTexture(cursorMaskTexture, index: 3)
+        }
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+    }
+
+    private func encodeBlackHole(
+        _ buffer: MTLCommandBuffer,
+        target: MTLTexture,
+        scene: MTLTexture,
+        frame: inout FrameUniforms,
+        settings: inout ShaderRenderSettings
+    ) {
+        guard let encoder = buffer.makeRenderCommandEncoder(
+            descriptor: renderPass(target: target, clear: true)
+        ) else { return }
+        encoder.label = "Ported black-hole geodesic pass"
+        encoder.setRenderPipelineState(blackHolePipeline)
+        encoder.setFragmentBytes(&frame, length: MemoryLayout<FrameUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&settings, length: MemoryLayout<ShaderRenderSettings>.stride, index: 1)
+        encoder.setFragmentTexture(scene, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+    }
+
+    private func encodeParticles(
+        _ buffer: MTLCommandBuffer,
+        target: MTLTexture,
+        frame: inout FrameUniforms,
+        count: Int
+    ) {
+        guard count > 0, let particleBuffer else { return }
+        if let compute = buffer.makeComputeCommandEncoder() {
+            compute.label = "GPU particle update"
+            compute.setComputePipelineState(particleUpdatePipeline)
+            compute.setBuffer(particleBuffer, offset: 0, index: 0)
+            compute.setBytes(&frame, length: MemoryLayout<FrameUniforms>.stride, index: 1)
+            let width = min(particleUpdatePipeline.maxTotalThreadsPerThreadgroup, 128)
+            compute.dispatchThreads(
+                MTLSize(width: count, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: width, height: 1, depth: 1)
+            )
+            compute.endEncoding()
+        }
+        guard let render = buffer.makeRenderCommandEncoder(
+            descriptor: renderPass(target: target, clear: false)
+        ) else { return }
+        render.label = "Post-lensing Hawking particles"
+        render.setRenderPipelineState(particleRenderPipeline)
+        render.setVertexBuffer(particleBuffer, offset: 0, index: 0)
+        render.setVertexBytes(
+            &frame,
+            length: MemoryLayout<FrameUniforms>.stride,
+            index: 1
+        )
+        render.drawPrimitives(
+            type: .point,
+            vertexStart: 0,
+            vertexCount: count * 2
+        )
+        render.endEncoding()
+    }
+
+    private func encodeBloom(
+        _ buffer: MTLCommandBuffer,
+        hdr: MTLTexture,
+        first: MTLTexture,
+        second: MTLTexture,
+        settings: inout ShaderRenderSettings
+    ) {
+        if let extract = buffer.makeRenderCommandEncoder(
+            descriptor: renderPass(target: first, clear: true)
+        ) {
+            extract.label = "Bloom bright extraction"
+            extract.setRenderPipelineState(bloomExtractPipeline)
+            extract.setFragmentBytes(&settings, length: MemoryLayout<ShaderRenderSettings>.stride, index: 0)
+            extract.setFragmentTexture(hdr, index: 0)
+            extract.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            extract.endEncoding()
+        }
+        var horizontal: UInt32 = 1
+        if let blur = buffer.makeRenderCommandEncoder(
+            descriptor: renderPass(target: second, clear: true)
+        ) {
+            blur.label = "Horizontal bloom"
+            blur.setRenderPipelineState(bloomBlurPipeline)
+            blur.setFragmentBytes(&settings, length: MemoryLayout<ShaderRenderSettings>.stride, index: 0)
+            blur.setFragmentBytes(&horizontal, length: MemoryLayout<UInt32>.stride, index: 1)
+            blur.setFragmentTexture(first, index: 0)
+            blur.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            blur.endEncoding()
+        }
+        horizontal = 0
+        if let blur = buffer.makeRenderCommandEncoder(
+            descriptor: renderPass(target: first, clear: true)
+        ) {
+            blur.label = "Vertical bloom"
+            blur.setRenderPipelineState(bloomBlurPipeline)
+            blur.setFragmentBytes(&settings, length: MemoryLayout<ShaderRenderSettings>.stride, index: 0)
+            blur.setFragmentBytes(&horizontal, length: MemoryLayout<UInt32>.stride, index: 1)
+            blur.setFragmentTexture(second, index: 0)
+            blur.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            blur.endEncoding()
+        }
+    }
+
+    private func encodeTemporalAA(
+        _ buffer: MTLCommandBuffer,
+        current: MTLTexture,
+        bloom: MTLTexture,
+        history: MTLTexture,
+        target: MTLTexture,
+        frame: inout FrameUniforms,
+        settings: inout ShaderRenderSettings
+    ) {
+        guard let encoder = buffer.makeRenderCommandEncoder(
+            descriptor: renderPass(target: target, clear: true)
+        ) else { return }
+        encoder.label = "Temporal AA and bloom resolve"
+        encoder.setRenderPipelineState(temporalPipeline)
+        encoder.setFragmentBytes(&frame, length: MemoryLayout<FrameUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&settings, length: MemoryLayout<ShaderRenderSettings>.stride, index: 1)
+        encoder.setFragmentTexture(current, index: 0)
+        encoder.setFragmentTexture(bloom, index: 1)
+        encoder.setFragmentTexture(history, index: 2)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+    }
+
+    private func encodeComposite(
+        _ buffer: MTLCommandBuffer,
+        pass: MTLRenderPassDescriptor,
+        source: MTLTexture
+    ) {
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+        guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
+        encoder.label = "Transparent local composite"
+        encoder.setRenderPipelineState(compositePipeline)
+        encoder.setScissorRect(
+            MTLScissorRect(
+                x: 0,
+                y: 0,
+                width: source.width,
+                height: source.height
+            )
+        )
+        encoder.setFragmentTexture(source, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+    }
+
+    private func renderPass(target: MTLTexture, clear: Bool) -> MTLRenderPassDescriptor {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = clear ? .clear : .load
+        pass.colorAttachments[0].storeAction = .store
+        if clear { pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0) }
+        return pass
+    }
+
+    private func allocateTextures(size: CGSize) {
+        lastDrawableSize = size
+        let width = max(1, Int(size.width))
+        let height = max(1, Int(size.height))
+        sceneTexture = makeTexture(width: width, height: height, label: "Unified local scene")
+        hdrTexture = makeTexture(width: width, height: height, label: "Black-hole HDR")
+        resolvedTexture = makeTexture(width: width, height: height, label: "TAA resolved")
+        historyTexture = makeTexture(width: width, height: height, label: "TAA history")
+        let bloomDivisor = settings.qualityPreset == .low ? 4 : 2
+        bloomTextureA = makeTexture(
+            width: max(1, width / bloomDivisor),
+            height: max(1, height / bloomDivisor),
+            label: "Bloom A"
+        )
+        bloomTextureB = makeTexture(
+            width: max(1, width / bloomDivisor),
+            height: max(1, height / bloomDivisor),
+            label: "Bloom B"
+        )
+        resetTemporalHistory()
+    }
+
+    func loadSelectedImage(_ url: URL?) {
+        guard let url else {
+            selectedImageTexture = nil
+            resetTemporalHistory()
+            return
+        }
+        selectedImageTexture = try? MTKTextureLoader(device: device).newTexture(
+            URL: url,
+            options: [
+                .SRGB: true,
+                .textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue),
+                .textureStorageMode: NSNumber(value: MTLStorageMode.private.rawValue)
+            ]
+        )
+        resetTemporalHistory()
+    }
+
+    func loadProxyIcons(_ proxies: [DragVisualProxy]) {
+        let icons = Array(proxies.prefix(12))
+        guard !icons.isEmpty else {
+            proxyIconTexture = nil
+            return
+        }
+        let side = 64
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .type2DArray
+        descriptor.pixelFormat = .rgba8Unorm_srgb
+        descriptor.width = side
+        descriptor.height = side
+        descriptor.arrayLength = icons.count
+        descriptor.mipmapLevelCount = 1
+        descriptor.storageMode = .shared
+        descriptor.usage = [.shaderRead]
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            proxyIconTexture = nil
+            return
+        }
+        let colourSpace = CGColorSpaceCreateDeviceRGB()
+        for (slice, proxy) in icons.enumerated() {
+            guard let image = proxy.icon.cgImage(
+                forProposedRect: nil,
+                context: nil,
+                hints: nil
+            ) else { continue }
+            var pixels = [UInt8](repeating: 0, count: side * side * 4)
+            pixels.withUnsafeMutableBytes { bytes in
+                guard let base = bytes.baseAddress,
+                      let context = CGContext(
+                        data: base,
+                        width: side,
+                        height: side,
+                        bitsPerComponent: 8,
+                        bytesPerRow: side * 4,
+                        space: colourSpace,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                      )
+                else { return }
+                context.clear(CGRect(x: 0, y: 0, width: side, height: side))
+                context.interpolationQuality = .high
+                context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+            }
+            pixels.withUnsafeBytes { bytes in
+                guard let base = bytes.baseAddress else { return }
+                texture.replace(
+                    region: MTLRegionMake2D(0, 0, side, side),
+                    mipmapLevel: 0,
+                    slice: slice,
+                    withBytes: base,
+                    bytesPerRow: side * 4,
+                    bytesPerImage: side * side * 4
+                )
+            }
+        }
+        texture.label = "Cached successful-drop icon proxies"
+        proxyIconTexture = texture
+        resetTemporalHistory()
+    }
+
+    func clearProxyIcons() {
+        proxyIconTexture = nil
+    }
+
+    private func makeTexture(width: Int, height: Int, label: String) -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.usage = [.renderTarget, .shaderRead, .shaderWrite]
+        descriptor.storageMode = .private
+        let texture = device.makeTexture(descriptor: descriptor)
+        texture?.label = label
+        return texture
+    }
+
+    private func makeCursorMaskTexture() -> MTLTexture? {
+        let side = 32
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r8Unorm,
+            width: side,
+            height: side,
+            mipmapped: false
+        )
+        descriptor.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            return nil
+        }
+        texture.label = "Cached cursor afterimage mask"
+        var pixels = [UInt8](repeating: 0, count: side * side)
+        for y in 0..<side {
+            for x in 0..<side {
+                let px = (Float(x) + 0.5) / Float(side) - 0.5
+                let py = (Float(y) + 0.5) / Float(side) - 0.5
+                let shaft = abs(px + 0.03) < 0.055 &&
+                    py > -0.25 && py < 0.14
+                let headY = py + 0.19
+                let head = headY > -0.18 && headY < 0.08 &&
+                    abs(px) < (headY + 0.20) * 0.72
+                pixels[y * side + x] = shaft || head ? 255 : 0
+            }
+        }
+        texture.replace(
+            region: MTLRegionMake2D(0, 0, side, side),
+            mipmapLevel: 0,
+            withBytes: pixels,
+            bytesPerRow: side
+        )
+        return texture
+    }
+
+    private func ensureParticleBuffer() {
+        let capacity = max(1, min(Int(settings.particleCount), 2048))
+        guard particleBuffer == nil || allocatedParticleCapacity < capacity else { return }
+        allocatedParticleCapacity = capacity
+        // Metal Particle is eight floats.
+        particleBuffer = device.makeBuffer(
+            length: capacity * MemoryLayout<Float>.stride * 8,
+            options: .storageModeShared
+        )
+        particleBuffer?.label = "Reusable Hawking particles"
+        if let particleBuffer {
+            memset(particleBuffer.contents(), 0, particleBuffer.length)
+        }
+    }
+
+    private func effectiveParticleCount() -> UInt32 {
+        let base = reduceMotion
+            ? min(settings.particleCount, 48)
+            : min(settings.particleCount, 2048)
+        return adaptivePressure >= 2 ? max(24, base / 2) : base
+    }
+
+    private func particleBurst(burst: Float) -> Float {
+        let idle = displayedMass * 0.06
+        guard burst > 0 else { return idle }
+        return max(idle, sin(burst * .pi))
+    }
+
+    private func makeInteractionUniforms(viewSize: CGSize) -> InteractionUniforms {
+        func metalPosition(_ point: CGPoint) -> SIMD2<Float> {
+            SIMD2(
+                Float(point.x / max(viewSize.width, 1)),
+                Float(1 - point.y / max(viewSize.height, 1))
+            )
+        }
+        return InteractionUniforms(
+            currentPosition: metalPosition(interaction.current),
+            previousPosition: metalPosition(interaction.previous),
+            velocity: SIMD2(Float(interaction.velocity.dx), Float(-interaction.velocity.dy)),
+            echo0: metalPosition(interaction.echo0),
+            echo1: metalPosition(interaction.echo1),
+            echo2: metalPosition(interaction.echo2),
+            influenceAmount: Float(interaction.influence),
+            stateChangeTime: Float(interaction.changedAt - startTime),
+            isExternalDragActive: interaction.externalDragActive ? 1 : 0,
+            cursorAfterimageEnabled:
+                settings.cursorAfterimageEnabled && !reduceMotion ? 1 : 0
+        )
+    }
+
+    private func collapseProgress(now: TimeInterval) -> Float {
+        guard let collapseStart else { return 0 }
+        return Float(min(max((now - collapseStart) / 1.15, 0), 1))
+    }
+
+    private func burstProgress(now: TimeInterval) -> Float {
+        guard let burstStart else { return 0 }
+        return Float(min(max((now - burstStart) / 0.72, 0), 1))
+    }
+
+    private func publishDiagnostics(
+        cpuStart: TimeInterval,
+        now: TimeInterval,
+        bloomSize: CGSize,
+        particleCount: UInt32
+    ) {
+        diagnosticsFrames += 1
+        let elapsed = now - diagnosticsEpoch
+        guard elapsed >= 0.5 else { return }
+        let diagnostics = RendererDiagnostics(
+            fps: Double(diagnosticsFrames) / elapsed,
+            cpuMilliseconds: (ProcessInfo.processInfo.systemUptime - cpuStart) * 1000,
+            gpuMilliseconds: gpuTiming.latest(),
+            activeResolution: lastDrawableSize,
+            bloomResolution: bloomSize,
+            geodesicSteps: adaptivePressure >= 4
+                ? max(16, settings.geodesicSteps -
+                      UInt32((adaptivePressure - 3) * 8))
+                : settings.geodesicSteps,
+            particleCount: particleCount,
+            proxyCount:
+                consumption?.detailedItemCount ?? ejection?.detailedItemCount ?? 0,
+            cursorInstances: interaction.influence > 0 ? CursorAfterimageModel.maxInstances : 0,
+            normalizedMass: displayedMass,
+            quality: settings.qualityPreset.title
+        )
+        diagnosticsFrames = 0
+        diagnosticsEpoch = now
+        onDiagnostics?(diagnostics)
+    }
+
+    private func updateAdaptivePressure(view: MTKView) {
+        let gpu = gpuTiming.latest()
+        guard gpu > 0 else { return }
+        let targetFPS = max(1, view.preferredFramesPerSecond)
+        let budget = 1000.0 / Double(targetFPS)
+        if gpu > budget * 1.08 {
+            pressureFrames = max(0, pressureFrames) + 1
+            if pressureFrames >= 20, adaptivePressure < 5 {
+                adaptivePressure += 1
+                pressureFrames = 0
+                applyAdaptiveDrawableScale(view: view)
+            }
+        } else if gpu < budget * 0.62 {
+            pressureFrames = min(0, pressureFrames) - 1
+            if pressureFrames <= -120, adaptivePressure > 0 {
+                adaptivePressure -= 1
+                pressureFrames = 0
+                applyAdaptiveDrawableScale(view: view)
+            }
+        } else {
+            pressureFrames = 0
+        }
+        if adaptivePressure >= 5, interaction.influence <= 0,
+           consumption == nil, ejection == nil, collapseStart == nil,
+           burstStart == nil {
+            view.preferredFramesPerSecond = 20
+        }
+    }
+
+    private func applyAdaptiveDrawableScale(view: MTKView) {
+        guard adaptivePressure == 3 || adaptivePressure == 2 ||
+              adaptivePressure == 4 else { return }
+        let pressureScale: CGFloat = adaptivePressure >= 3 ? 0.78 : 1.0
+        let qualityScale = CGFloat(settings.internalRenderScale)
+        let backing = view.window?.backingScaleFactor ?? 1
+        let size = CGSize(
+            width: max(1, view.bounds.width * backing * qualityScale * pressureScale),
+            height: max(1, view.bounds.height * backing * qualityScale * pressureScale)
+        )
+        if abs(view.drawableSize.width - size.width) > 2 {
+            view.drawableSize = size
+            resetTemporalHistory()
+        }
+    }
+}

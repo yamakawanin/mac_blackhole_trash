@@ -1,0 +1,239 @@
+import SwiftUI
+
+struct SettingsView: View {
+    @EnvironmentObject private var appState: AppState
+
+    var body: some View {
+        TabView {
+            Form {
+                Picker("Language / 语言", selection: $appState.language) {
+                    ForEach(AppLanguage.allCases) {
+                        Text($0.nativeTitle).tag($0)
+                    }
+                }
+                Picker(t("Display mode", "显示模式"), selection: Binding(
+                    get: { appState.displayMode },
+                    set: { appState.setDisplayMode($0) }
+                )) {
+                    ForEach(DisplayMode.allCases) {
+                        Text($0.title(language: appState.language)).tag($0)
+                    }
+                }
+                Picker(t("Appearance", "外观"), selection: appearanceBinding) {
+                    ForEach(AppearancePreset.allCases) { Text($0.title).tag($0) }
+                }
+                Picker(t("Quality", "质量"), selection: qualityBinding) {
+                    ForEach(QualityPreset.allCases) { Text($0.title).tag($0) }
+                }
+                Toggle(
+                    t("Cursor Gravitational Afterimage", "鼠标引力残影"),
+                    isOn: setting(\.cursorAfterimageEnabled)
+                )
+                Toggle(
+                    t("Lock black-hole position", "锁定黑洞位置"),
+                    isOn: Binding(
+                        get: { appState.positionLocked },
+                        set: { appState.setPositionLocked($0) }
+                    )
+                )
+                Toggle(
+                    t("Diagnostics overlay", "诊断信息层"),
+                    isOn: setting(\.diagnosticsEnabled)
+                )
+                Text(appState.positionLocked
+                     ? t(
+                        "Unlock to drag the transparent drop target to a new position.",
+                        "解除锁定后，可拖动黑洞到新位置。"
+                     )
+                     : t(
+                        "Drag the visible yellow ring; the position is saved per display.",
+                        "拖动可见黄圈即可移动；位置会按显示器分别保存。"
+                     ))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                LabeledContent(t("Afterimage intensity", "残影强度")) {
+                    Slider(value: setting(\.cursorAfterimageIntensity), in: 0...0.35)
+                        .frame(width: 230)
+                }
+                Divider()
+                LabeledContent(t("Trash", "废纸篓")) {
+                    HStack {
+                        Button(t("Refresh", "刷新")) { appState.refreshTrash() }
+                        Button(t("Empty Trash…", "清空废纸篓…"), role: .destructive) {
+                            appState.emptyTrash()
+                        }
+                        .disabled(appState.statistics.itemCount == 0)
+                    }
+                }
+            }
+            .padding()
+            .tabItem { Label(t("General", "通用"), systemImage: "gear") }
+
+            ScrollView {
+                Form {
+                    settingSlider(t("Black-hole radius", "黑洞半径"), \.holeRadius, 0.005...0.1)
+                    settingSlider(t("Lens depth", "透镜深度"), \.lensDepth, 0...20)
+                    settingSlider(t("Star gain", "星光增益"), \.starGain, 0...2)
+                    settingSlider(t("Disk inner radius", "吸积盘内半径"), \.diskInner, 1.6...8)
+                    settingSlider(t("Disk outer radius", "吸积盘外半径"), \.diskOuter, 4...20)
+                    settingSlider(t("Disk inclination", "吸积盘倾角"), \.diskInclination, 0...1.5707)
+                    settingSlider(t("Disk roll", "吸积盘旋转角"), \.diskRoll, -3.1416...3.1416)
+                    settingSlider(t("Disk emission", "吸积盘发光强度"), \.diskEmission, 0...4)
+                    settingSlider(t("Disk opacity", "吸积盘不透明度"), \.diskOpacity, 0...1)
+                    settingSlider(t("Disk temperature", "吸积盘温度"), \.diskTemperature, 2000...20000)
+                    settingSlider(t("Doppler mix", "多普勒混合"), \.dopplerMix, 0...1)
+                    settingSlider(t("Beaming exponent", "相对论束射指数"), \.beamingExponent, 0...6)
+                    settingSlider(t("Disk speed", "吸积盘速度"), \.diskSpeed, -10...10)
+                    settingSlider(t("Disk winding", "吸积盘缠绕"), \.diskWinding, 0...15)
+                    settingSlider(t("Disk contrast", "吸积盘对比度"), \.diskContrast, 0...2)
+                    settingSlider(t("Exposure", "曝光"), \.exposure, 0.05...5)
+                    settingSlider(t("Bloom threshold", "泛光阈值"), \.bloomThreshold, 0...3)
+                    settingSlider(t("Bloom intensity", "泛光强度"), \.bloomIntensity, 0...1.5)
+                    settingSlider(t("Bloom radius", "泛光半径"), \.bloomRadius, 0...24)
+                    settingSlider(t("Internal render scale", "内部渲染比例"), \.internalRenderScale, 0.5...1.25)
+                    Stepper(
+                        "\(t("Geodesic steps", "测地线步数")): \(appState.rendererSettings.geodesicSteps)",
+                        value: setting(\.geodesicSteps),
+                        in: 16...96,
+                        step: 4
+                    )
+                    Stepper(
+                        "\(t("Particle count", "粒子数量")): \(appState.rendererSettings.particleCount)",
+                        value: setting(\.particleCount),
+                        in: 0...2048,
+                        step: 64
+                    )
+                }
+                .padding()
+            }
+            .tabItem { Label(t("Renderer", "渲染器"), systemImage: "camera.filters") }
+
+            Form {
+                Picker(
+                    t("Background", "背景"),
+                    selection: Binding(
+                        get: { appState.backgroundMode },
+                        set: { appState.setBackgroundMode($0) }
+                    )
+                ) {
+                    ForEach(BackgroundMode.allCases) { mode in
+                        Text(mode.title(language: appState.language)).tag(mode)
+                    }
+                }
+                Button(t("Choose Image…", "选择图片…")) {
+                    appState.chooseBackgroundImage()
+                }
+                    .disabled(appState.backgroundMode != .selectedImage)
+                if let image = appState.selectedImageURL,
+                   appState.backgroundMode == .selectedImage {
+                    Text(image.lastPathComponent)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text(appState.desktopCaptureState.description(language: appState.language))
+                    .foregroundStyle(
+                        appState.desktopCaptureState == .active
+                            ? Color.green : Color.secondary
+                    )
+                if appState.backgroundMode == .liveDesktop,
+                   appState.desktopCaptureState != .active {
+                    Button(t(
+                        "Enable / Retry Live Desktop Lensing…",
+                        "启用 / 重试实时桌面引力透镜…"
+                    )) {
+                        appState.setDesktopCaptureEnabled(true)
+                    }
+                }
+                Text(t(
+                    "When enabled, ScreenCaptureKit supplies real desktop pixels to the same unified geodesic pass used by proxies and cursor echoes. Capture remains local and in memory.",
+                    "启用后，ScreenCaptureKit 会把真实桌面像素送入与文件代理、鼠标残影相同的统一测地线渲染。捕获只在本机内存中处理。"
+                ))
+                    .foregroundStyle(.secondary)
+                Text(t(
+                    "The real macOS pointer and Finder drag image remain controlled by macOS.",
+                    "真实 macOS 鼠标和 Finder 拖拽图像仍由系统控制。"
+                ))
+                    .foregroundStyle(.secondary)
+            }
+            .padding()
+            .tabItem { Label(t("Permissions", "权限"), systemImage: "lock.shield") }
+
+            #if DEBUG
+            Form {
+                Picker(t("Simulated Trash mass", "模拟废纸篓质量"), selection: $appState.demoMass) {
+                    ForEach(DemoMass.allCases) { Text($0.title).tag($0) }
+                }
+                .onChange(of: appState.demoMass) {
+                    appState.windowController?.updateRenderState()
+                }
+                Text(t(
+                    "These controls never move, delete, or create real files.",
+                    "这些控制不会移动、删除或创建真实文件。"
+                ))
+                    .foregroundStyle(.secondary)
+                ForEach(DebugSimulation.allCases) { simulation in
+                    Button(simulation.title) {
+                        appState.runDebugSimulation(simulation)
+                    }
+                }
+                Divider()
+                Picker(t("Quality preset", "质量预设"), selection: qualityBinding) {
+                    ForEach(QualityPreset.allCases) {
+                        Text($0.title).tag($0)
+                    }
+                }
+            }
+            .padding()
+            .tabItem { Label(t("Debug", "调试"), systemImage: "ladybug") }
+            #endif
+        }
+        .frame(width: 620, height: 620)
+    }
+
+    private func t(_ english: String, _ chinese: String) -> String {
+        appState.text(english, chinese)
+    }
+
+    private var appearanceBinding: Binding<AppearancePreset> {
+        Binding {
+            appState.rendererSettings.appearancePreset
+        } set: { preset in
+            appState.rendererSettings.apply(preset)
+            appState.persistSettings()
+        }
+    }
+
+    private var qualityBinding: Binding<QualityPreset> {
+        Binding {
+            appState.rendererSettings.qualityPreset
+        } set: { preset in
+            appState.rendererSettings.applyQuality(preset)
+            appState.persistSettings()
+        }
+    }
+
+    private func setting<T>(_ keyPath: WritableKeyPath<RenderSettings, T>) -> Binding<T> {
+        Binding {
+            appState.rendererSettings[keyPath: keyPath]
+        } set: { value in
+            appState.rendererSettings[keyPath: keyPath] = value
+            appState.persistSettings()
+        }
+    }
+
+    private func settingSlider(
+        _ title: String,
+        _ keyPath: WritableKeyPath<RenderSettings, Float>,
+        _ range: ClosedRange<Float>
+    ) -> some View {
+        LabeledContent(title) {
+            HStack {
+                Slider(value: setting(keyPath), in: range)
+                Text(appState.rendererSettings[keyPath: keyPath], format: .number.precision(.fractionLength(2)))
+                    .monospacedDigit()
+                    .frame(width: 70, alignment: .trailing)
+            }
+            .frame(width: 340)
+        }
+    }
+}
