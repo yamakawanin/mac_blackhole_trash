@@ -39,6 +39,37 @@ enum RenderDebugMode: String, CaseIterable, Identifiable, Codable {
     case redshiftFactor
     case absorptionEventState
     case transactionVersusVisualState
+    case rayStatus
+    case captureVersusEscape
+    case geodesicStepCount
+    case impactParameter
+    case criticalImpactRatio
+    case minimumRadius
+    case accumulatedAngle
+    case orbitCount
+    case periapsisStatus
+    case backgroundPlaneHit
+    case returningForegroundPlaneHit
+    case uvDisplacement
+    case zeroMassIdentityDifference
+    case dragSource
+    case dragForegroundUV
+    case dragOpticalAlpha
+    case safeRegion
+    case logicalCenter
+    case visualCenter
+    case dropTargetCenter
+    case currentVelocity
+    case desiredVelocity
+    case boundaryForce
+    case interactionSlowdown
+    case movementState
+    case absorptionAnchor
+    case diskNormal
+    case diskTilt
+    case diskPrecession
+    case diskNutation
+    case alignmentForce
 
     var id: String { rawValue }
     var shaderValue: UInt32 {
@@ -49,6 +80,9 @@ enum RenderDebugMode: String, CaseIterable, Identifiable, Codable {
 struct RenderSettings: Codable, Equatable {
     var appearancePreset: AppearancePreset = .default
     var qualityPreset: QualityPreset = .high
+    var absorptionQualityPreset: QualityPreset = .high
+    var lensingEnabled = true
+    var referenceRK4Mode = false
     var holeRadius: Float = 0.02
     var lensDepth: Float = 13
     var starGain: Float = 0.25
@@ -69,10 +103,20 @@ struct RenderSettings: Codable, Equatable {
     var bloomIntensity: Float = 0.45
     var bloomRadius: Float = 8
     var particleCount: UInt32 = 384
-    var geodesicSteps: UInt32 = 48
+    var geodesicSteps: UInt32 = 256
     var internalRenderScale: Float = 1
     var cursorAfterimageEnabled = true
+    var cursorDelayEnabled = true
+    var cursorDelayStrength: Float = 1
     var cursorAfterimageIntensity: Float = 0.72
+    var dragProxyRetrolensingEnabled = true
+    var autonomousMovementEnabled = true
+    var movementSpeedPreset: MovementSpeedPreset = .natural
+    var localPerturbationEnabled = true
+    var precessionEnabled = true
+    var diskTiltDegrees: Float = 3.5
+    var precessionSpeed: Float = 0.18
+    var nutationDegrees: Float = 0.5
     var absorptionAnimationEnabled = true
     var absorptionCaptureStrength: Float = 1
     var tidalDeformationStrength: Float = 1

@@ -3,6 +3,22 @@ import XCTest
 @testable import BlackHoleTrash
 
 final class InteractionWindowTests: XCTestCase {
+    func testBlackHoleContextMenuOffersQuitAction() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let source = try String(
+            contentsOf: root.appendingPathComponent(
+                "BlackHoleTrash/DragDrop/DragDropView.swift"
+            ),
+            encoding: .utf8
+        )
+        XCTAssertTrue(source.contains("\"Quit BlackHole Trash\""))
+        XCTAssertTrue(source.contains("\"退出 BlackHole Trash\""))
+        XCTAssertTrue(source.contains("#selector(quitApplication)"))
+        XCTAssertTrue(source.contains("NSApp.terminate(nil)"))
+    }
+
     @MainActor
     func testDropWindowAcceptsMouseMovementWithoutActivation() throws {
         guard let screen = NSScreen.main ?? NSScreen.screens.first else {
@@ -30,6 +46,17 @@ final class InteractionWindowTests: XCTestCase {
         XCTAssertEqual(view.layer?.shadowOpacity, 0)
         XCTAssertEqual(view.layer?.backgroundColor, NSColor.clear.cgColor)
         XCTAssertTrue(view.acceptsFirstMouse(for: nil))
+    }
+
+    func testInteractiveWindowCoversPhotonRingWithoutExpandingCommitZone() {
+        XCTAssertGreaterThanOrEqual(
+            DropTargetGeometry.side,
+            DropTargetGeometry.magneticRadius * 2
+        )
+        XCTAssertLessThan(
+            DropTargetGeometry.dropRadius,
+            DropTargetGeometry.magneticRadius
+        )
     }
 
     func testDisplayAndBackgroundModesHaveBothLanguages() {

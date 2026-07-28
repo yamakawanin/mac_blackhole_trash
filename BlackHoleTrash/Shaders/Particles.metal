@@ -68,6 +68,7 @@ kernel void particleUpdateKernel(
 vertex ParticleRaster particleVertex(
     const device Particle *particles [[buffer(0)]],
     constant FrameUniforms &frame [[buffer(1)]],
+    constant ShaderRenderSettings &settings [[buffer(2)]],
     uint id [[vertex_id]]
 ) {
     uint particleID = id >> 1;
@@ -86,6 +87,23 @@ vertex ParticleRaster particleVertex(
     );
     out.pointSize = p.age < p.lifetime
         ? p.size * (isTrail ? 0.62 : 1.0) : 0.0;
+    // This pass is composited after the geodesic pass, so it must explicitly
+    // respect the event horizon. Particles are born at the centre but remain
+    // invisible until they have cleared the pure-black shadow.
+    float aspect = frame.resolution.x / max(frame.resolution.y, 1.0);
+    float2 horizonDelta =
+        (renderPosition - frame.blackHoleCenter) * float2(aspect, 1.0);
+    float massScale = blackHoleVisualMassScale(
+        frame.normalizedTrashMass,
+        frame.collapseProgress
+    );
+    float shadowRadius = max(settings.holeRadius * massScale, 0.003);
+    float horizonVisibility = smoothstep(
+        shadowRadius * 1.08,
+        shadowRadius * 1.34,
+        length(horizonDelta)
+    );
+    out.pointSize *= horizonVisibility;
     if (isTrail && frame.reduceMotion != 0) out.pointSize = 0.0;
     out.ageRatio = saturate(p.age / max(p.lifetime, 1e-4));
     out.temperature = p.temperature;

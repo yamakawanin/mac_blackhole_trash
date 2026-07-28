@@ -9,16 +9,16 @@ differ.
 | `mainImage` | `blackHoleFragment` | Adapted | Metal entry point consumes explicit buffers and the unified local scene. |
 | `hash21` | `bhHash21` | Direct translation | Metal `fract`, `dot`; no semantic change. |
 | `vnoiseWrapY` | `bhWrappedNoise` | Direct translation | Period denominator guarded. |
-| `mirrorUV` | `bhMirrorUV` | Direct translation | Used before scene sampling. |
+| `mirrorUV` | — | Deliberately removed | Desktop coordinates clamp; they must never wrap across displays. |
 | `rot` | `bhRotate` | Direct translation | Explicit `float2`. |
 | `lissa` | — | Replaced because Ghostty-specific | Window position is stored per display. |
 | `blackbody` | `bhBlackbody` | Direct translation | Temperature clamped before logarithms. |
 | `stars` | `bhStars` | Adapted | Time is an explicit argument. |
 | weak-field branch in `mainImage` | `bhWeakLensCoordinate` | Adapted | Shared callable coordinate/falloff function; mass and active-region coordinates are explicit. |
 | `B_CRIT` | `kCriticalImpact` | Direct translation | `constexpr` Metal constant. |
-| near-field initialization | `BHGeodesicState` / `bhTraceGeodesic` | Rewritten for Metal | State/result structs split across headers; loop has fixed cap plus runtime step count. |
-| leapfrog acceleration | `bhAcceleration` | Direct translation | Radius denominator is clamped to avoid NaN/Inf. |
-| horizon tests | `bhTraceGeodesic.captured` | Direct translation | Same `r<1`; exhausted near rays use source `r<2` rule. |
+| near-field initialization | `BHTraceResult` / `bhTraceGeodesic` | Rewritten for canonical units | Finite observer, impact parameter, first integral, status and flags. |
+| leapfrog acceleration | `bhOrbitDerivative` / `bhRK4Step` | Replaced for correctness | Integrates `u''=-u+3u²`; bounded at 512 steps. |
+| horizon tests | `BHGeodesicCaptured` | Rewritten for canonical units | Capture occurs at `r<=2(1+epsilon)`. |
 | thin-plane sign crossing | `bhAccumulateDiskCrossing` | Adapted | Explicit inout HDR emission/transmittance. |
 | disk radial band | `bhDiskBand` | Direct translation | Sanitized radii arrive via settings. |
 | Keplerian pattern | `bhDiskStreaks` | Direct translation | Runtime settings and explicit time/dilation. |
@@ -26,7 +26,7 @@ differ.
 | Doppler/redshift `g` | `bhRelativisticShift` | Direct translation | All normalizations and denominator are guarded. |
 | Shakura–Sunyaev profile | `bhTemperatureProfile` | Direct translation | Inputs sanitized. |
 | disk HDR tone map | `bhToneMapEmission` | Direct translation | Kept separate from background colour. |
-| terminal `texture(iChannel0)` | `unifiedSceneTexture.sample` | Replaced because Ghostty-specific | Scene includes fallback/capture, proxies, cursor echo, and lensable particles. |
+| terminal `texture(iChannel0)` | `unifiedSceneTexture.sample` | Replaced because Ghostty-specific | Rear scene only; cursor/active drag are separate foreground optical sources. |
 | token decode functions | — | Replaced because Ghostty-specific | Real Trash statistics drive mass. |
 | Pomodoro schedule | — | Replaced because Ghostty-specific | No work timer in the product. |
 | demo tour | `RenderSettings.applyAppearancePreset` | Adapted | Presets update uniforms live. |
@@ -35,7 +35,9 @@ differ.
 | event-horizon mask | `bhEventHorizonMask` | Newly implemented | Shared by all unified-scene elements and testable on CPU. |
 | cursor colour data channel | `InteractionUniforms` | Replaced because Ghostty-specific | Real cursor stays untouched; only an app-owned ghost participates. |
 | — | `sceneAssemblyFragment` | Newly implemented | Builds the unified scene texture before lensing. |
-| — | `sceneAssemblyFragment` cursor branch | Newly implemented | Up to three positions from fixed storage and a cached arrow-mask texture; the OS cursor stays external. |
+| — | `bhSampleOpticalCursor` / `bhSampleOpticalDragProxy` | Newly implemented | Returning foreground-plane hits only; direct OS images stay external. |
+| — | `fileMeshVertex` / `fileAbsorptionUpdateKernel` | Newly implemented | 16×16 icon mesh followed by unified GPU large-fragment/fine-particle physics. |
+| — | `fileTrailVertex` | Newly implemented | Short trails orient opposite actual particle velocity. |
 | — | `particleUpdateKernel` / particle passes | Newly implemented | GPU particle state and post-lensing Hawking emission. |
 | — | `bloomExtract` / `bloomBlur` | Newly implemented | Downsampled HDR post-processing. |
 | — | `temporalAAFragment` | Newly implemented | Jitter history, neighborhood clamp/rejection, and spatial fallback during major motion. |
@@ -43,26 +45,24 @@ differ.
 
 ## Current deviations
 
-- The source shader integrates 48 steps. The Metal loop has a compile-time
-  ceiling of 96 and uses a uniform quality limit so settings do not require
-  recompilation.
+- The source shader's pseudo-Newtonian leapfrog was replaced with the requested
+  canonical Schwarzschild RK4 reference, capped at 512 steps.
 - Ghostty's opaque terminal sample always emitted alpha 1. The desktop app
   derives alpha from lens/disk/star/proxy energy and keeps untouched pixels
   transparent.
 - The source’s nonphysical work-area shield is removed. A continuously smooth
   local influence boundary replaces it.
-- Actual macOS cursor and Finder drag artwork never enter the Metal pipeline.
-  The port only includes bounded app-owned proxy representations.
+- The direct macOS cursor and Finder drag artwork remain system-composed.
+  Cached app-owned textures enter only the returning-foreground optical pass.
 
-## Phase status (2026-07-26)
+## Phase status (2026-07-27)
 
-Implemented: source analysis, native two-window foundation, core shader port,
-dynamic local active bounds, ScreenCaptureKit/selected-image/procedural
-backgrounds, unified scene assembly, cached icon consumption and failed-item
-ejection, fixed-buffer cursor afterimages, bloom, TAA with spatial fallback,
-GPU Hawking particles, adaptive diagnostics, per-display repositioning,
-debounced Trash monitoring, confirmed Empty Trash, live presets/settings, and
-Debug-only non-mutating simulations.
+Implemented: source analysis, native two-window foundation, canonical RK4
+geodesics, finite rear/returning planes, ScreenCaptureKit and foreground
+retrolensing, delayed cursor history, transaction-safe deformable icon matter,
+GPU fragmentation/particles/trails, autonomous per-display movement,
+tilt/precession/nutation, shadow-safe bloom, locally rejecting TAA, diagnostics,
+Trash monitoring, settings, and Debug-only non-mutating simulations.
 
 The remaining verification boundary is real source-versus-port screenshot
 capture and hardware performance profiling. Neither is represented as

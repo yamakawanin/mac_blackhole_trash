@@ -25,7 +25,10 @@ final class CaptureTextureBridge: @unchecked Sendable {
             textureCache,
             pixelBuffer,
             nil,
-            .bgra8Unorm,
+            // The matching sRGB texture/drawable transfer functions cancel
+            // for captured code values. Their primaries are identified by the
+            // display profile attached to the CAMetalLayer.
+            .bgra8Unorm_srgb,
             CVPixelBufferGetWidth(pixelBuffer),
             CVPixelBufferGetHeight(pixelBuffer),
             0,
@@ -55,4 +58,3 @@ final class CaptureTextureBridge: @unchecked Sendable {
         if let textureCache { CVMetalTextureCacheFlush(textureCache, 0) }
     }
 }
-

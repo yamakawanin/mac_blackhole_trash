@@ -95,17 +95,23 @@ final class DragDropView: NSView {
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         appState?.dragState = .detected
+        let previews = candidateURLs(sender).compactMap(DragVisualProxy.init)
+        appState?.windowController?.beginForegroundDragPreview(
+            proxies: previews
+        )
         updateDrag(sender)
         appState?.windowController?.setDragOverlayVisible(true)
-        return candidateURLs(sender).isEmpty ? [] : .move
+        return previews.isEmpty ? [] : .move
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
         updateDrag(sender)
         let point = convert(sender.draggingLocation, from: nil)
         let distance = hypot(point.x - bounds.midX, point.y - bounds.midY)
-        appState?.dragState = distance < 62 ? .insideDropZone :
-            distance < 88 ? .insideMagneticRange : .hovering
+        appState?.dragState =
+            distance < DropTargetGeometry.dropRadius ? .insideDropZone :
+            distance < DropTargetGeometry.magneticRadius
+                ? .insideMagneticRange : .hovering
         return candidateURLs(sender).isEmpty ? [] : .move
     }
 
@@ -114,13 +120,14 @@ final class DragDropView: NSView {
         pointerTracker?.cancel()
         onInteractionChanged?()
         appState?.windowController?.setDragOverlayVisible(false)
+        appState?.windowController?.endForegroundDragPreview()
         dragVelocityTracker.reset()
     }
 
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let point = convert(sender.draggingLocation, from: nil)
         let distance = hypot(point.x - bounds.midX, point.y - bounds.midY)
-        guard distance < 62 else { return false }
+        guard distance < DropTargetGeometry.dropRadius else { return false }
         if case .success = validator.validate(candidateURLs(sender)) { return true }
         return false
     }
@@ -129,6 +136,7 @@ final class DragDropView: NSView {
         let result = validator.validate(candidateURLs(sender))
         guard case .success(let urls) = result, let appState else {
             appState?.dragState = .failed
+            appState?.windowController?.endForegroundDragPreview()
             return false
         }
         // Capture icon/name metadata while source URLs still exist. These
@@ -164,16 +172,26 @@ final class DragDropView: NSView {
                 }
                 return nil
             }
+            // The Finder-owned direct image remains authoritative until the
+            // transaction resolves. Only now remove the reversible optical
+            // foreground source before committed matter or rejection begins.
+            pointerTracker?.cancel()
+            onInteractionChanged?()
+            appState.windowController?.endForegroundDragPreview()
+            var visualEndDelay: TimeInterval = 0
             if !succeeded.isEmpty {
                 let successfulSet = Set(succeeded.map(\.standardizedFileURL))
                 let successfulProxies = visualProxies.filter {
                     successfulSet.contains($0.sourceURL.standardizedFileURL)
                 }
                 appState.dragState = .consuming
-                appState.windowController?.beginConsumption(
-                    proxies: successfulProxies,
-                    totalCount: succeeded.count,
-                    release: release
+                visualEndDelay = max(
+                    visualEndDelay,
+                    appState.windowController?.beginConsumption(
+                        proxies: successfulProxies,
+                        totalCount: succeeded.count,
+                        release: release
+                    ) ?? 0
                 )
             }
             let failedSet = Set(
@@ -186,14 +204,14 @@ final class DragDropView: NSView {
                 failedSet.contains($0.sourceURL.standardizedFileURL)
             }
             if !failedProxies.isEmpty {
-                appState.windowController?.beginEjection(
-                    proxies: failedProxies,
-                    delay: succeeded.isEmpty
-                        ? 0
-                        : ConsumptionEvent(
-                            startTime: 0,
-                            totalItemCount: succeeded.count
-                        ).duration + 0.08
+                let rejectionDelay = visualEndDelay > 0
+                    ? visualEndDelay + 0.04 : 0
+                visualEndDelay = max(
+                    visualEndDelay,
+                    appState.windowController?.beginEjection(
+                        proxies: failedProxies,
+                        delay: rejectionDelay
+                    ) ?? 0
                 )
             }
             if failures.isEmpty {
@@ -203,14 +221,24 @@ final class DragDropView: NSView {
                 appState.lastError = failures.joined(separator: "\n")
             }
             appState.refreshTrash()
-            appState.windowController?.setDragOverlayVisible(false)
+            if visualEndDelay > 0 {
+                appState.windowController?.hideDragOverlay(
+                    after: visualEndDelay
+                )
+            } else {
+                appState.windowController?.setDragOverlayVisible(false)
+            }
         }
         return true
     }
 
     override func concludeDragOperation(_ sender: NSDraggingInfo?) {
-        pointerTracker?.cancel()
-        onInteractionChanged?()
+        if appState?.dragState != .dropAccepted &&
+            appState?.dragState != .movingToTrash {
+            pointerTracker?.cancel()
+            onInteractionChanged?()
+            appState?.windowController?.endForegroundDragPreview()
+        }
         dragVelocityTracker.reset()
     }
 
@@ -267,6 +295,18 @@ final class DragDropView: NSView {
         )
         empty.target = self
         menu.addItem(empty)
+        menu.addItem(.separator())
+        let quit = NSMenuItem(
+            title: appState.text(
+                "Quit BlackHole Trash",
+                "退出 BlackHole Trash"
+            ),
+            action: #selector(quitApplication),
+            keyEquivalent: "q"
+        )
+        quit.keyEquivalentModifierMask = .command
+        quit.target = self
+        menu.addItem(quit)
         return menu
     }
 
@@ -279,6 +319,8 @@ final class DragDropView: NSView {
     @objc private func emptyTrash() { appState?.emptyTrash() }
 
     @objc private func openSettings() { appState?.openSettings() }
+
+    @objc private func quitApplication() { NSApp.terminate(nil) }
 
     @objc private func enableLiveDesktopLensing() {
         appState?.setBackgroundMode(.liveDesktop)

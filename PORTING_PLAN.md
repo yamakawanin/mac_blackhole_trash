@@ -31,12 +31,13 @@ unmodified.
    shadow radius is `B_CRIT = 3*sqrt(3)/2`.
 3. Uses a continuous Gaussian distance window and work-area shield.
 4. Uses a finite-camera weak-field fit outside `diskOuter + 3`.
-5. Inside that radius, integrates null geodesics from `(impact, Z0)` with a
-   kick-drift-kick (leapfrog) scheme.
+5. Inside that radius, integrates the canonical Schwarzschild null orbit
+   `u''=-u+3u²` from a finite observer with bounded adaptive RK4.
 6. Tests every integration segment for a thin accretion-disk plane crossing,
    accumulates HDR disk emission, and attenuates background transmittance.
 7. Projects escaped rays to a background plane, samples a mirrored background,
-   adds lensed procedural stars, tone-maps disk emission, and emits the result.
+   adds a diagnostic-only lensed pattern, tone-maps disk emission, and emits
+   the result. The shipped background defaults to Live Desktop.
 
 Helper symbols are `hash21`, `vnoiseWrapY`, `mirrorUV`, `rot`, `lissa`,
 `blackbody`, and `stars`. Token/Pomodoro/demo functions are application-state
@@ -51,7 +52,8 @@ concerns and are replaced by real Trash mass plus explicit demo controls.
 - Screen offsets are aspect-corrected in units of render-target height.
 - The physical system is rolled in its screen plane before geodesic tracing.
 - The background/scene texture uses normalized coordinates and clamp-to-edge
-  sampling; the port keeps `mirrorUV` to preserve the source's mirrored repeat.
+  sampling. Mirror repeat was deliberately removed so desktop content cannot
+  wrap across a display boundary.
 - The local scene target and black-hole target are `rgba16Float`. Final output
   is premultiplied alpha into a transparent `bgra8Unorm_srgb` drawable.
 - Swift matrices are avoided in the physical pass; explicit vector formulas
@@ -61,18 +63,12 @@ concerns and are replaced by real Trash mass plus explicit demo controls.
 
 ### Null geodesics and the critical region
 
-Units set the Schwarzschild radius to one. Parallel camera rays begin at
-`x=(impact.x, impact.y, Z0)`, `v=(0,0,-1)`, conserve `h²=dot(impact,impact)`,
-and integrate
-
-`a = -(3/2) h² x / r⁵`.
-
-Each adaptive step uses a symmetric kick-drift-kick update. A ray is captured
-at `r < 1`; the far-observer critical impact parameter is
-`b_crit=3*sqrt(3)/2`, and exhausted rays still within `r < 2` are treated as
-captured. This produces the event-horizon shadow and winding close to the
-`r=1.5` photon sphere. Disk crossings on winding rays create the photon ring
-and higher-order images rather than a separately painted circle.
+Canonical units are `G=c=M=1`, so the horizon is `r=2`, the photon sphere is
+`r=3`, and the critical impact is `b_c=3√3`. A finite observer constructs the
+orbital plane and initializes `u=1/r` from the Schwarzschild first integral.
+Adaptive RK4 integrates `u'=q`, `q'=-u+3u²`, detects periapsis from the sign of
+`q`, classifies capture/escape/plane hits, and accumulates angle and coordinate
+travel time. Disk crossings on winding rays create the photon-ring emission.
 
 ### Near/far lensing
 
@@ -98,7 +94,8 @@ file matter is a deliberate post-lensing physical pass so it can approach and
 cross the rendered horizon without becoming part of the captured desktop.
 
 ScreenCaptureKit is optional. When unavailable or denied, the scene label and
-documentation state that only application-rendered/fallback content is lensed.
+documentation states that unavailable desktop pixels are not replaced by a
+synthetic product fallback.
 Captured cursor output is disabled.
 
 ### Accretion disk

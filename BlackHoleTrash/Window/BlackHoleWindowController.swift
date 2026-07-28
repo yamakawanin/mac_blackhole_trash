@@ -14,6 +14,7 @@ final class BlackHoleWindowController: NSObject {
         let pointer: PointerInteractionTracker
         let captureManager: ScreenCaptureManager
         let diagnosticsView: DiagnosticsOverlayView
+        let motion: BlackHoleMotionController
     }
 
     private let appState: AppState
@@ -22,6 +23,7 @@ final class BlackHoleWindowController: NSObject {
     private var displays: [DisplayWindows] = []
     private var captureStates: [CGDirectDisplayID: DesktopCaptureState] = [:]
     private var screenObserver: NSObjectProtocol?
+    private var motionTimer: Timer?
 
     init(appState: AppState) {
         self.appState = appState
@@ -31,6 +33,49 @@ final class BlackHoleWindowController: NSObject {
 
     func install() {
         rebuildDisplays()
+        if ProcessInfo.processInfo.environment[
+            "BLACKHOLE_DIAGNOSTIC_LIVE_DESKTOP"
+        ] == "1" {
+            // Runtime verification only. This does not persist or alter the
+            // user's capture preference.
+            Task { await setDesktopCaptureEnabled(true) }
+        }
+        #if DEBUG
+        if ProcessInfo.processInfo.environment[
+            "BLACKHOLE_DIAGNOSTIC_ABSORPTION"
+        ] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                [weak self] in
+                guard let self else { return }
+                self.setDragOverlayVisible(true)
+                let release = self.displays.first.map {
+                    DragReleaseKinematics(
+                        position: CGPoint(
+                            x: $0.dropTarget.frame.midX - 86,
+                            y: $0.dropTarget.frame.midY + 32
+                        ),
+                        velocity: CGVector(dx: 190, dy: -45),
+                        timestamp: ProcessInfo.processInfo.systemUptime
+                    )
+                }
+                let duration = self.beginConsumption(
+                    proxies: self.simulatedProxies(count: 3),
+                    totalCount: 3,
+                    release: release
+                )
+                self.hideDragOverlay(after: duration)
+            }
+        }
+        #endif
+        motionTimer = Timer.scheduledTimer(
+            withTimeInterval: 1.0 / 30.0,
+            repeats: true
+        ) { [weak self] _ in
+            Task { @MainActor in self?.updateAutonomousMotion() }
+        }
+        if let motionTimer {
+            RunLoop.main.add(motionTimer, forMode: .common)
+        }
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
@@ -41,6 +86,8 @@ final class BlackHoleWindowController: NSObject {
     }
 
     func tearDown() {
+        motionTimer?.invalidate()
+        motionTimer = nil
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         let captureManagers = displays.map(\.captureManager)
         Task {
@@ -74,6 +121,15 @@ final class BlackHoleWindowController: NSObject {
     private func makeDisplayWindows(screen: NSScreen) -> DisplayWindows? {
         let overlay = VisualOverlayWindow(screen: screen)
         let center = positionStore.position(for: screen)
+        let displayNumber = (
+            screen.deviceDescription[
+                NSDeviceDescriptionKey("NSScreenNumber")
+            ] as? NSNumber
+        )?.uint64Value ?? 1
+        let motion = BlackHoleMotionController(
+            center: center,
+            seed: displayNumber &* 0x9e3779b97f4a7c15
+        )
         let localSize = CGSize(width: 600, height: 600)
         let metalView = BlackHoleMetalView(
             frame: NSRect(
@@ -94,14 +150,17 @@ final class BlackHoleWindowController: NSObject {
         let diagnosticsView = DiagnosticsOverlayView(
             frame: NSRect(
                 x: metalView.frame.minX,
-                y: metalView.frame.maxY - 142,
-                width: 330,
-                height: 134
+                y: metalView.frame.maxY - 238,
+                width: 460,
+                height: 230
             )
         )
         diagnosticsView.isHidden = !appState.rendererSettings.diagnosticsEnabled
         overlay.contentView?.addSubview(diagnosticsView)
-        guard let renderer = MetalRenderer(view: metalView) else { return nil }
+        guard let renderer = MetalRenderer(
+            view: metalView,
+            outputColorSpace: screen.colorSpace?.cgColorSpace
+        ) else { return nil }
         renderer.cursorPositionProvider = { [weak overlay, weak metalView] in
             guard let overlay, let metalView, let contentView = overlay.contentView
             else { return nil }
@@ -116,8 +175,6 @@ final class BlackHoleWindowController: NSObject {
                 y: 1 - point.y / max(metalView.bounds.height, 1)
             )
         }
-        renderer.proceduralBackgroundEnabled =
-            appState.backgroundMode == .proceduralStars
         guard let metalDevice = metalView.device else { return nil }
         let captureManager = ScreenCaptureManager(device: metalDevice)
         renderer.captureTextureProvider = { [weak captureManager] in
@@ -135,8 +192,12 @@ final class BlackHoleWindowController: NSObject {
             )
         }
 
+        let dropSide = DropTargetGeometry.side
         let dropRect = NSRect(
-            x: center.x - 75, y: center.y - 75, width: 150, height: 150
+            x: center.x - dropSide / 2,
+            y: center.y - dropSide / 2,
+            width: dropSide,
+            height: dropSide
         )
         let dropTarget = DropTargetWindow(frame: dropRect, screen: screen)
         let dragView = DragDropView(frame: NSRect(origin: .zero, size: dropRect.size))
@@ -185,7 +246,10 @@ final class BlackHoleWindowController: NSObject {
             )
             renderer?.interaction = sample
             metalView.isPaused = false
-            metalView.preferredFramesPerSecond = sample.influence > 0 ? 60 : 30
+            metalView.preferredFramesPerSecond = self.preferredFrameRate(
+                for: screen,
+                active: sample.influence > 0
+            )
         }
         dropTarget.contentView = dragView
         overlay.orderFrontRegardless()
@@ -201,7 +265,8 @@ final class BlackHoleWindowController: NSObject {
             ,
             captureManager: captureManager
             ,
-            diagnosticsView: diagnosticsView
+            diagnosticsView: diagnosticsView,
+            motion: motion
         )
     }
 
@@ -227,12 +292,25 @@ final class BlackHoleWindowController: NSObject {
             updateDrawableScale(for: display)
             if appState.rendererSettings.cursorAfterimageEnabled,
                appState.displayMode != .duringDrag {
-                display.metalView.preferredFramesPerSecond = min(
-                    max(display.screen.maximumFramesPerSecond, 60),
-                    120
-                )
+                display.metalView.preferredFramesPerSecond =
+                    preferredFrameRate(
+                        for: display.screen,
+                        active: true
+                    )
             }
         }
+    }
+
+    private func preferredFrameRate(
+        for screen: NSScreen,
+        active: Bool
+    ) -> Int {
+        let selected =
+            appState.rendererSettings.qualityPreset.preferredFramesPerSecond
+        let displayMaximum = max(screen.maximumFramesPerSecond, 30)
+        return active
+            ? min(selected, displayMaximum)
+            : min(selected, 30)
     }
 
     func applyPositionLock() {
@@ -244,12 +322,38 @@ final class BlackHoleWindowController: NSObject {
               let display = displays.first(where: { $0.screen === screen })
         else { return }
         let center = positionStore.constrained(requested, to: screen)
+        if !finished {
+            display.motion.beginUserDrag()
+            display.motion.setUserDraggedCenter(center)
+        } else {
+            display.motion.setUserDraggedCenter(center)
+            display.motion.finishUserDrag(
+                at: ProcessInfo.processInfo.systemUptime
+            )
+        }
+        placeBlackHole(
+            display,
+            at: center,
+            save: finished,
+            resetHistory: finished
+        )
+    }
+
+    private func placeBlackHole(
+        _ display: DisplayWindows,
+        at center: CGPoint,
+        save: Bool,
+        resetHistory: Bool
+    ) {
         let local = CGPoint(
-            x: center.x - screen.frame.minX,
-            y: center.y - screen.frame.minY
+            x: center.x - display.screen.frame.minX,
+            y: center.y - display.screen.frame.minY
         )
         display.dropTarget.setFrameOrigin(
-            CGPoint(x: center.x - 75, y: center.y - 75)
+            CGPoint(
+                x: center.x - DropTargetGeometry.side / 2,
+                y: center.y - DropTargetGeometry.side / 2
+            )
         )
         display.metalView.setFrameOrigin(
             CGPoint(
@@ -264,11 +368,87 @@ final class BlackHoleWindowController: NSObject {
                     display.diagnosticsView.frame.height - 8
             )
         )
-        if finished {
-            positionStore.save(center, for: screen)
+        if save {
+            positionStore.save(center, for: display.screen)
+        }
+        if resetHistory {
             display.renderer.resetTemporalHistory()
         }
         updateCaptureUV(for: display)
+    }
+
+    private func updateAutonomousMotion() {
+        guard !displays.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let active = displays.first(where: {
+            $0.renderer.interaction.externalDragActive ||
+            $0.renderer.fileAbsorption != nil
+        }) ?? displays.first(where: {
+            $0.screen.frame.contains(NSEvent.mouseLocation)
+        }) ?? displays[0]
+
+        for display in displays {
+            guard display.screen === active.screen else { continue }
+            if display.renderer.fileAbsorption != nil {
+                if display.motion.state != .absorbing {
+                    display.motion.beginAbsorption()
+                }
+            } else if display.motion.state == .absorbing {
+                display.motion.finishAbsorption(at: now)
+            }
+            let effectMargin = min(
+                max(display.metalView.frame.width * 0.20, 90),
+                180
+            )
+            let safeRegion = display.screen.visibleFrame.insetBy(
+                dx: effectMargin,
+                dy: effectMargin
+            )
+            let externalPosition: CGPoint? = {
+                guard display.renderer.interaction.externalDragActive else {
+                    return nil
+                }
+                // AppKit's drag callbacks and NSEvent share global point
+                // coordinates here. Do not reinterpret Metal-view points as
+                // DropTargetWindow-local coordinates.
+                return NSEvent.mouseLocation
+            }()
+            let snapshot = display.motion.update(
+                at: now,
+                safeRegion: safeRegion,
+                enabled: appState.rendererSettings.autonomousMovementEnabled,
+                positionLocked: appState.positionLocked,
+                speed: appState.rendererSettings.movementSpeedPreset
+                    .pointsPerSecond,
+                externalDragPosition: externalPosition,
+                dropRadius: DropTargetGeometry.dropRadius,
+                isHovering: appState.dragState == .insideDropZone ||
+                    appState.dragState == .insideMagneticRange
+            )
+            display.diagnosticsView.updateMotion(
+                snapshot,
+                safeRegion: safeRegion,
+                visualCenter: CGPoint(
+                    x: display.screen.frame.minX + display.metalView.frame.midX,
+                    y: display.screen.frame.minY + display.metalView.frame.midY
+                ),
+                dropTargetCenter: CGPoint(
+                    x: display.dropTarget.frame.midX,
+                    y: display.dropTarget.frame.midY
+                )
+            )
+            guard snapshot.state != .locked &&
+                    snapshot.state != .userDragging else { continue }
+            placeBlackHole(
+                display,
+                at: snapshot.logicalCenter,
+                save: false,
+                // The active crop moves across the captured desktop even
+                // though the black hole remains at local UV 0.5. Reject stale
+                // TAA rather than leaving an unrelated desktop ghost.
+                resetHistory: true
+            )
+        }
     }
 
     private func updateDrawableScale(for display: DisplayWindows) {
@@ -358,9 +538,12 @@ final class BlackHoleWindowController: NSObject {
         }
         if activeCount == 0 {
             appState.desktopCaptureEnabled = false
-            appState.desktopCaptureState = lastError.map {
-                .failed($0.localizedDescription)
-            } ?? .denied
+            appState.desktopCaptureState =
+                CapturePresentationPolicy.stateAfterStartFailure(
+                    permissionPreflightPassed:
+                        CGPreflightScreenCaptureAccess(),
+                    message: lastError?.localizedDescription
+                )
         } else {
             appState.desktopCaptureState = .requestingPermission
         }
@@ -375,6 +558,8 @@ final class BlackHoleWindowController: NSObject {
             appState.desktopCaptureState = .active
         } else if captureStates.values.contains(.requestingPermission) {
             appState.desktopCaptureState = .requestingPermission
+        } else if captureStates.values.contains(.restartRequired) {
+            appState.desktopCaptureState = .restartRequired
         } else if let failure = captureStates.values.first(where: {
             if case .failed = $0 { return true }
             return false
@@ -399,8 +584,6 @@ final class BlackHoleWindowController: NSObject {
 
     func applyBackgroundMode() {
         displays.forEach {
-            $0.renderer.proceduralBackgroundEnabled =
-                appState.backgroundMode == .proceduralStars
             $0.renderer.resetTemporalHistory()
         }
     }
@@ -441,11 +624,27 @@ final class BlackHoleWindowController: NSObject {
         }
     }
 
+    func beginForegroundDragPreview(proxies: [DragVisualProxy]) {
+        guard !proxies.isEmpty else { return }
+        displays.forEach {
+            $0.renderer.loadProxyIcons(proxies)
+            $0.renderer.resetTemporalHistory()
+        }
+    }
+
+    func endForegroundDragPreview() {
+        displays.forEach {
+            $0.renderer.clearProxyIcons()
+            $0.renderer.resetTemporalHistory()
+        }
+    }
+
+    @discardableResult
     func beginConsumption(
         proxies: [DragVisualProxy],
         totalCount: Int,
         release: DragReleaseKinematics? = nil
-    ) {
+    ) -> TimeInterval {
         consumption.begin(itemCount: totalCount)
         let duration = (consumption.event?.duration ?? 0.8) *
             TimeInterval(appState.rendererSettings.absorptionDurationMultiplier)
@@ -488,34 +687,49 @@ final class BlackHoleWindowController: NSObject {
                     inheritedVelocity: velocity,
                     duration: duration
                 )
+                display.motion.beginAbsorption()
             } else {
                 display.renderer.fileAbsorption = nil
             }
             display.metalView.isPaused = false
-            let maximum = display.screen.maximumFramesPerSecond
             display.metalView.preferredFramesPerSecond =
-                maximum >= 120 && appState.rendererSettings.qualityPreset == .ultra
-                ? 120 : 60
+                preferredFrameRate(for: display.screen, active: true)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.08) { [weak self] in
             self?.displays.forEach {
                 $0.renderer.consumption = nil
                 $0.renderer.fileAbsorption = nil
                 $0.renderer.clearProxyIcons()
-                $0.metalView.preferredFramesPerSecond = 30
+                $0.renderer.resetTemporalHistory()
+                $0.metalView.preferredFramesPerSecond =
+                    self?.preferredFrameRate(for: $0.screen, active: false) ?? 30
                 $0.metalView.isPaused =
                     self?.appState.displayMode == .duringDrag
+                if $0.motion.state == .absorbing {
+                    $0.motion.finishAbsorption(
+                        at: ProcessInfo.processInfo.systemUptime
+                    )
+                }
             }
         }
+        return duration + 0.08
     }
 
-    func beginEjection(proxies: [DragVisualProxy], delay: TimeInterval = 0) {
-        guard !proxies.isEmpty else { return }
+    @discardableResult
+    func beginEjection(
+        proxies: [DragVisualProxy],
+        delay: TimeInterval = 0
+    ) -> TimeInterval {
+        guard !proxies.isEmpty else { return 0 }
+        let totalDuration = delay + EjectionEvent(
+            startTime: 0,
+            itemCount: proxies.count
+        ).duration + 0.08
         if delay > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 self?.beginEjection(proxies: proxies)
             }
-            return
+            return totalDuration
         }
         let event = EjectionEvent(
             startTime: ProcessInfo.processInfo.systemUptime,
@@ -526,17 +740,29 @@ final class BlackHoleWindowController: NSObject {
             $0.renderer.loadProxyIcons(proxies)
             $0.renderer.ejection = event
             $0.metalView.isPaused = false
-            $0.metalView.preferredFramesPerSecond = 60
+            $0.metalView.preferredFramesPerSecond =
+                preferredFrameRate(for: $0.screen, active: true)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + event.duration + 0.08) {
             [weak self] in
             self?.displays.forEach {
                 $0.renderer.ejection = nil
                 $0.renderer.clearProxyIcons()
-                $0.metalView.preferredFramesPerSecond = 30
+                $0.metalView.preferredFramesPerSecond =
+                    self?.preferredFrameRate(for: $0.screen, active: false) ?? 30
                 $0.metalView.isPaused =
                     self?.appState.displayMode == .duringDrag
             }
+        }
+        return totalDuration
+    }
+
+    func hideDragOverlay(after delay: TimeInterval) {
+        guard appState.displayMode == .duringDrag else { return }
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + max(delay, 0)
+        ) { [weak self] in
+            self?.setDragOverlayVisible(false)
         }
     }
 
@@ -547,8 +773,7 @@ final class BlackHoleWindowController: NSObject {
             $0.renderer.collapseStart = now
             $0.metalView.isPaused = false
             $0.metalView.preferredFramesPerSecond =
-                $0.screen.maximumFramesPerSecond >= 120 &&
-                appState.rendererSettings.qualityPreset == .ultra ? 120 : 60
+                preferredFrameRate(for: $0.screen, active: true)
         }
     }
 
@@ -569,7 +794,8 @@ final class BlackHoleWindowController: NSObject {
             self?.displays.forEach {
                 $0.renderer.collapseStart = nil
                 $0.renderer.burstStart = nil
-                $0.metalView.preferredFramesPerSecond = 30
+                $0.metalView.preferredFramesPerSecond =
+                    self?.preferredFrameRate(for: $0.screen, active: false) ?? 30
                 $0.metalView.isPaused =
                     self?.appState.displayMode == .duringDrag
             }
@@ -596,7 +822,8 @@ final class BlackHoleWindowController: NSObject {
                 externalDragActive: true
             )
             $0.metalView.isPaused = false
-            $0.metalView.preferredFramesPerSecond = 60
+            $0.metalView.preferredFramesPerSecond =
+                preferredFrameRate(for: $0.screen, active: true)
         }
         setDragOverlayVisible(true)
         guard let cancelAfter else { return }
@@ -604,7 +831,8 @@ final class BlackHoleWindowController: NSObject {
             self?.appState.dragState = .cancelled
             self?.displays.forEach {
                 $0.renderer.interaction = PointerSample()
-                $0.metalView.preferredFramesPerSecond = 30
+                $0.metalView.preferredFramesPerSecond =
+                    self?.preferredFrameRate(for: $0.screen, active: false) ?? 30
             }
             self?.setDragOverlayVisible(false)
         }

@@ -23,26 +23,49 @@ final class CaptureFallbackTests: XCTestCase {
         )
     }
 
-    func testInactiveLiveDesktopDoesNotSubstituteProceduralStars() throws {
-        let root = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let scene = try String(
-            contentsOf: root.appendingPathComponent(
-                "BlackHoleTrash/Shaders/SceneAssembly.metal"
-            ),
-            encoding: .utf8
+    func testBackgroundModesExcludeProceduralFallbackAndDefaultToLiveDesktop() {
+        XCTAssertEqual(BackgroundMode.allCases, [.liveDesktop, .selectedImage])
+        XCTAssertEqual(
+            BackgroundMode(rawValue: "proceduralStars") ?? .liveDesktop,
+            .liveDesktop
         )
-        let renderer = try String(
-            contentsOf: root.appendingPathComponent(
-                "BlackHoleTrash/Renderer/MetalRenderer.swift"
-            ),
-            encoding: .utf8
-        )
+    }
 
-        XCTAssertTrue(scene.contains("if (capture.proceduralActive != 0)"))
-        XCTAssertTrue(renderer.contains(
-            "proceduralActive: proceduralBackgroundEnabled ? 1 : 0"
-        ))
+    func testStalePermissionPreflightRequestsRestartInsteadOfClaimingDenial() {
+        XCTAssertEqual(
+            CapturePresentationPolicy.stateAfterPermissionRequest(
+                requestGranted: true,
+                permissionPreflightPassed: false
+            ),
+            .restartRequired
+        )
+        XCTAssertEqual(
+            CapturePresentationPolicy.stateAfterPermissionRequest(
+                requestGranted: false,
+                permissionPreflightPassed: false
+            ),
+            .denied
+        )
+        XCTAssertEqual(
+            CapturePresentationPolicy.stateAfterPermissionRequest(
+                requestGranted: true,
+                permissionPreflightPassed: true
+            ),
+            .requestingPermission
+        )
+        XCTAssertEqual(
+            CapturePresentationPolicy.stateAfterStartFailure(
+                permissionPreflightPassed: false,
+                message: "Screen capture permission denied"
+            ),
+            .restartRequired
+        )
+        XCTAssertEqual(
+            CapturePresentationPolicy.stateAfterStartFailure(
+                permissionPreflightPassed: true,
+                message: "Display disappeared"
+            ),
+            .failed("Display disappeared")
+        )
     }
 }

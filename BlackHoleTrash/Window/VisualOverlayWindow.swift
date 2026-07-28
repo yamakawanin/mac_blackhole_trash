@@ -11,6 +11,7 @@ final class VisualOverlayWindow: NSWindow {
         )
         isOpaque = false
         backgroundColor = .clear
+        colorSpace = screen.colorSpace ?? .sRGB
         hasShadow = false
         ignoresMouseEvents = true
         collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]

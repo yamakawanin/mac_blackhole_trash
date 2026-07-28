@@ -55,6 +55,17 @@ struct CursorOpticsUniforms {
     var padding: UInt32 = 0
 }
 
+struct DragOpticsUniforms {
+    var sourcePosition = SIMD2<Float>(-10, -10)
+    var textureSizePixels = SIMD2<Float>(64, 64)
+    var anchorPixels = SIMD2<Float>(32, 32)
+    var velocity = SIMD2<Float>(repeating: 0)
+    var intensity: Float = 0.72
+    var directSuppressionRadiusPixels: Float = 34
+    var enabled: UInt32 = 0
+    var itemCount: UInt32 = 0
+}
+
 struct ShaderRenderSettings {
     var holeRadius: Float
     var lensDepth: Float
@@ -78,6 +89,11 @@ struct ShaderRenderSettings {
     var bloomRadius: Float
     var geodesicSteps: UInt32
     var particleCount: UInt32
+    var diskTiltRadians: Float
+    var precessionSpeed: Float
+    var nutationRadians: Float
+    var precessionEnabled: UInt32
+    var lensingEnabled: UInt32
 
     init(_ settings: RenderSettings) {
         holeRadius = settings.holeRadius
@@ -102,5 +118,15 @@ struct ShaderRenderSettings {
         bloomRadius = settings.bloomRadius
         geodesicSteps = settings.geodesicSteps
         particleCount = settings.particleCount
+        // Keep the three-dimensional motion subtle even when an older saved
+        // V3 preference contains the former, much larger defaults.
+        diskTiltRadians = min(max(settings.diskTiltDegrees, 0), 6) * .pi / 180
+        precessionSpeed = min(max(settings.precessionSpeed, 0), 0.5)
+        nutationRadians = min(max(settings.nutationDegrees, 0), 1.25) * .pi / 180
+        precessionEnabled = settings.precessionEnabled ? 1 : 0
+        lensingEnabled = settings.lensingEnabled ? 1 : 0
+        if settings.referenceRK4Mode {
+            geodesicSteps = 512
+        }
     }
 }

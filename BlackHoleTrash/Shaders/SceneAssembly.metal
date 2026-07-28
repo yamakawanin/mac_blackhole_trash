@@ -40,9 +40,21 @@ fragment half4 sceneAssemblyFragment(
     float3 scene = 0.0;
     float alpha = 0.0;
     if (capture.proceduralActive != 0) {
-        float2 grid = floor(uv * frame.resolution / 13.0);
+        // Sparse antialiased point sources. The former implementation
+        // coloured an entire 13×13-pixel hash cell, which visibly produced
+        // square "pixels" once lensed.
+        float2 cellCoordinate = uv * frame.resolution / 18.0;
+        float2 grid = floor(cellCoordinate);
+        float2 local = fract(cellCoordinate) - 0.5;
         float h = sceneHash(grid);
-        float sparkle = h > 0.92 ? pow((h - 0.92) / 0.08, 5.0) : 0.0;
+        float radius = mix(0.045, 0.14, sceneHash(grid + 3.9));
+        float point = h > 0.965
+            ? 1.0 - smoothstep(radius * 0.35, radius, length(local))
+            : 0.0;
+        float halo = h > 0.992
+            ? exp(-length(local) * length(local) * 90.0) * 0.22
+            : 0.0;
+        float sparkle = point + halo;
         float3 colour = mix(
             float3(1.0, 0.72, 0.48),
             float3(0.62, 0.78, 1.0),
@@ -62,37 +74,6 @@ fragment half4 sceneAssemblyFragment(
         float4 image = float4(selectedImageTexture.sample(captureSampler, uv));
         scene = image.rgb;
         alpha = image.a;
-    }
-
-    // Finder retains the authoritative drag image. This subordinate proxy is
-    // visual-only before release and disappears immediately on exit/cancel.
-    if (interaction.isExternalDragActive != 0 &&
-        interaction.influenceAmount > 0.001) {
-        float2 toward = frame.blackHoleCenter - interaction.currentPosition;
-        float distance = max(length(toward), 1e-5);
-        float2 direction = toward / distance;
-        float2 tangent = float2(-direction.y, direction.x);
-        float pull = interaction.influenceAmount * 5.0 / frame.resolution.y;
-        float orbit = sin(frame.time * 9.0) * interaction.influenceAmount *
-            2.0 / frame.resolution.y;
-        float2 proxyPosition = interaction.currentPosition +
-            direction * pull + tangent * orbit;
-        float2 q = (uv - proxyPosition) * frame.resolution.y / 38.0;
-        q.x /= 1.0 + interaction.influenceAmount * 0.04;
-        q.y *= 1.0 + interaction.influenceAmount * 0.02;
-        float proxy = 1.0 - smoothstep(
-            0.42,
-            0.50,
-            max(abs(q.x), abs(q.y))
-        );
-        float opacity = proxy * mix(0.12, 0.28, interaction.influenceAmount);
-        float3 proxyTint = mix(
-            float3(0.64, 0.79, 1.0),
-            float3(1.0, 0.47, 0.12),
-            interaction.influenceAmount
-        );
-        scene = scene * (1.0 - opacity) + proxyTint * opacity;
-        alpha = max(alpha, opacity);
     }
 
     // Failed filesystem operations never cross the horizon. Their cached

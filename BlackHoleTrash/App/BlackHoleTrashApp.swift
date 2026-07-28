@@ -15,6 +15,6 @@ struct BlackHoleTrashApp: App {
             SettingsView()
                 .environmentObject(delegate.appState)
         }
+        .defaultSize(width: 620, height: 620)
     }
 }
-

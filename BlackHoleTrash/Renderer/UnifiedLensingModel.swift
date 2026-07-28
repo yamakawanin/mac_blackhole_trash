@@ -2,7 +2,8 @@ import Foundation
 import simd
 
 enum UnifiedLensingModel {
-    static let criticalImpact: Float = 2.5980762
+    // Canonical G = c = M = 1 Schwarzschild critical impact, 3√3 M.
+    static let criticalImpact: Float = 5.1961524
 
     static func influenceFalloff(distance: Float, support: Float) -> Float {
         let x = min(max(1 - distance / max(support, 0.0001), 0), 1)
@@ -11,6 +12,20 @@ enum UnifiedLensingModel {
 
     static func eventHorizonOccludes(worldImpact: Float) -> Bool {
         worldImpact < criticalImpact
+    }
+
+    static func visualMassScale(
+        normalizedMass: Float,
+        collapseProgress: Float
+    ) -> Float {
+        var scale = 0.85 + (1.42 - 0.85) *
+            min(max(normalizedMass, 0), 1)
+        if collapseProgress > 0 {
+            let t = min(max((collapseProgress - 0.2) / 0.8, 0), 1)
+            let smooth = t * t * (3 - 2 * t)
+            scale *= 1 + (0.18 - 1) * smooth
+        }
+        return scale
     }
 
     static func weakLensCoordinate(
@@ -33,4 +48,3 @@ enum CursorAfterimageModel {
         enabled && !reduceMotion && influence > 0
     }
 }
-

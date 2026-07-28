@@ -13,12 +13,15 @@ accepted release callback. It also moves the black-hole center while unlocked.
 `AppState` owns persisted settings, capture/background state, errors, and
 statistics.
 
-Background acquisition is procedural, selected-image, or ScreenCaptureKit.
-`sceneAssemblyFragment` writes it together with file proxies and fixed-buffer
-cursor echoes to `unifiedSceneTexture`. `blackHoleFragment` is the sole
-authoritative lens/horizon/disk transform. Post-lensing GPU particles, bloom,
-TAA/spatial fallback, tone mapping, and the scissored premultiplied composite
-follow. Reusable textures/buffers remain local to each renderer.
+Product background acquisition is selected-image or ScreenCaptureKit. A
+procedural pattern remains available only to explicit developer diagnostics
+and is not a user-facing background or automatic fallback.
+`sceneAssemblyFragment` writes the chosen source together with file proxies
+and fixed-buffer cursor echoes to `unifiedSceneTexture`. `blackHoleFragment`
+is the sole authoritative lens/horizon/disk transform. Post-lensing GPU
+particles, bloom, TAA/spatial fallback, tone mapping, and the scissored
+premultiplied composite follow. Reusable textures/buffers remain local to each
+renderer.
 
 `TrashMonitor` uses a debounced filesystem source; recursive statistics run in
 background and never follow symbolic links. ScreenCaptureKit excludes this app

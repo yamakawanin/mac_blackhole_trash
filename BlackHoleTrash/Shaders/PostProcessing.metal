@@ -6,6 +6,11 @@
 */
 #include "SharedTypes.h"
 
+static float postQuinticCoverage(float value) {
+    float x = saturate(value);
+    return x * x * x * (x * (x * 6.0 - 15.0) + 10.0);
+}
+
 fragment half4 bloomExtractFragment(
     RasterData in [[stage_in]],
     constant ShaderRenderSettings &settings [[buffer(0)]],
@@ -14,18 +19,41 @@ fragment half4 bloomExtractFragment(
 ) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
     float4 source = float4(hdrTexture.sample(s, in.uv));
-    float brightness = max(source.r, max(source.g, source.b));
+    if (frame.normalizedTrashMass <= 1e-6) return half4(0.0);
+    // ScreenCaptureKit supplies SDR desktop pixels in [0, 1]. Blooming those
+    // pixels brightens white pages, text, and window chrome a second time
+    // inside the transparent overlay. Extract only radiance above the SDR
+    // ceiling, which is energy produced by the black-hole renderer itself.
+    float3 bloomEnergy = max(source.rgb - float3(1.0), 0.0);
+    float excessBrightness = max(
+        bloomEnergy.r,
+        max(bloomEnergy.g, bloomEnergy.b)
+    );
+    float hdrThreshold = max(
+        0.01,
+        (settings.bloomThreshold - 0.65) * 0.20
+    );
     float weight = smoothstep(
-        settings.bloomThreshold,
-        settings.bloomThreshold + 0.35,
-        brightness
+        hdrThreshold,
+        hdrThreshold + 0.16,
+        excessBrightness
     );
     float aspect = frame.resolution.x / max(frame.resolution.y, 1.0);
     float2 p = (in.uv - frame.blackHoleCenter) * float2(aspect, 1.0);
-    float shadow = max(settings.holeRadius, 0.025) *
-        mix(0.68, 1.42, frame.normalizedTrashMass);
-    weight *= smoothstep(shadow * 1.05, shadow * 1.38, length(p));
-    return half4(half3(source.rgb * weight), half(source.a * weight));
+    float shadow = max(
+        settings.holeRadius * blackHoleVisualMassScale(
+            frame.normalizedTrashMass,
+            frame.collapseProgress
+        ),
+        0.003
+    );
+    float radius = length(p);
+    float emissionBand =
+        smoothstep(shadow * 1.02, shadow * 1.24, radius) *
+        (1.0 - smoothstep(shadow * 3.4, shadow * 4.2, radius));
+    weight *= emissionBand;
+    float bloomAlpha = saturate(excessBrightness * weight);
+    return half4(half3(bloomEnergy * weight), half(bloomAlpha));
 }
 
 fragment half4 bloomBlurFragment(
@@ -57,12 +85,18 @@ fragment half4 temporalAAFragment(
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 texel = 1.0 / max(frame.resolution, float2(1.0));
     float4 current = float4(currentTexture.sample(s, in.uv));
+    if (frame.normalizedTrashMass <= 1e-6) return half4(current);
     float4 bloom = float4(bloomTexture.sample(s, in.uv));
     float aspect = frame.resolution.x / max(frame.resolution.y, 1.0);
     float2 blackHoleOffset =
         (in.uv - frame.blackHoleCenter) * float2(aspect, 1.0);
-    float shadow = max(settings.holeRadius, 0.025) *
-        mix(0.68, 1.42, frame.normalizedTrashMass);
+    float shadow = max(
+        settings.holeRadius * blackHoleVisualMassScale(
+            frame.normalizedTrashMass,
+            frame.collapseProgress
+        ),
+        0.003
+    );
     bloom *= smoothstep(shadow * 1.04, shadow * 1.42, length(blackHoleOffset));
     current.rgb += bloom.rgb * settings.bloomIntensity;
     current.a = max(current.a, bloom.a * settings.bloomIntensity);
@@ -119,13 +153,58 @@ fragment half4 temporalAAFragment(
 
 fragment half4 transparentCompositeFragment(
     RasterData in [[stage_in]],
+    constant FrameUniforms &frame [[buffer(0)]],
+    constant ShaderRenderSettings &settings [[buffer(1)]],
     texture2d<half> resolvedTexture [[texture(0)]]
 ) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
     float4 value = max(float4(resolvedTexture.sample(s, in.uv)), 0.0);
-    // Tone-map HDR while retaining premultiplied transparency.
+    // Preserve captured SDR desktop colours and premultiplied transparency
+    // exactly. Only compress values above 1.0 from disk emission/bloom;
+    // applying x/(1+x) to the entire desktop made the transparent local
+    // overlay visibly grey at its edge.
     float alpha = saturate(value.a);
+    if (alpha <= 1e-4) {
+        return half4(0.0);
+    }
     float3 straight = alpha > 1e-5 ? value.rgb / alpha : 0.0;
-    straight = straight / (1.0 + straight);
-    return half4(half3(straight * alpha), half(alpha));
+    straight = straight / (1.0 + max(straight - 1.0, 0.0));
+    // Remove the last low-alpha TAA/bloom residue instead of allowing it to
+    // appear as a white halo on the transparent window.
+    float transparentCoverage = smoothstep(0.002, 0.02, alpha);
+    // TAA and bloom run after the lens pass and can therefore spread colour
+    // back outside its transparent support. Reconstruct the exact optical
+    // bound here and fade every post-process contribution to exact zero.
+    float aspect = frame.resolution.x / max(frame.resolution.y, 1.0);
+    float2 offset =
+        (in.uv - frame.blackHoleCenter) * float2(aspect, 1.0);
+    float massScale = blackHoleVisualMassScale(
+        frame.normalizedTrashMass,
+        frame.collapseProgress
+    );
+    float shadowRadius = max(settings.holeRadius * massScale, 0.003);
+    float diskSupportScale =
+        max(settings.diskOuter, settings.diskInner + 0.5) /
+        5.1961524 + 2.25;
+    float support = shadowRadius * clamp(diskSupportScale, 4.25, 6.0);
+    float edgePixels =
+        max((support - length(offset)) * frame.resolution.y, 0.0);
+    // A hard cut at a fixed inward pixel radius draws the support boundary as
+    // a circle whenever the captured desktop differs even slightly from the
+    // live desktop. Use a zero-slope quintic ramp instead. It starts at exact
+    // transparency at the physical support edge and reaches full coverage
+    // only after the lens displacement is already visually meaningful.
+    float edgeFadePixels = clamp(
+        support * frame.resolution.y * 0.12,
+        18.0,
+        48.0
+    );
+    float radialCoverage =
+        postQuinticCoverage(edgePixels / max(edgeFadePixels, 1.0));
+    float outputAlpha =
+        alpha * transparentCoverage * radialCoverage;
+    if (outputAlpha <= 1e-4) {
+        return half4(0.0);
+    }
+    return half4(half3(straight * outputAlpha), half(outputAlpha));
 }

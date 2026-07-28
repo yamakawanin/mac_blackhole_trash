@@ -10,6 +10,7 @@ struct TrashStatistics: Equatable, Sendable {
         itemCount: 0, totalBytes: 0, allocatedBytes: 0, lastModification: nil
     )
     static let referenceMaximumBytes: Int64 = 100_000_000_000
+    static let minimumIdleMass: Float = 0.18
 
     static func normalizedMass(
         totalBytes: Int64,
@@ -20,8 +21,15 @@ struct TrashStatistics: Equatable, Sendable {
         return Float(min(max(numerator / denominator, 0), 1))
     }
 
+    /// The real application must retain a visible, clickable drop target even
+    /// when Trash is empty or temporarily unreadable. The mathematical
+    /// `normalizedMass` function remains exact at zero for renderer tests and
+    /// the explicit Empty diagnostic mode.
+    static func visibleIdleMass(totalBytes: Int64) -> Float {
+        max(normalizedMass(totalBytes: totalBytes), minimumIdleMass)
+    }
+
     var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
     }
 }
-

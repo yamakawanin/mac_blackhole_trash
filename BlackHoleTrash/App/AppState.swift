@@ -35,19 +35,16 @@ enum DisplayMode: String, CaseIterable, Identifiable {
 }
 
 enum BackgroundMode: String, CaseIterable, Identifiable {
-    case proceduralStars
-    case selectedImage
     case liveDesktop
+    case selectedImage
 
     var id: String { rawValue }
     func title(language: AppLanguage) -> String {
         switch (self, language) {
-        case (.proceduralStars, .english): "Procedural Stars"
-        case (.proceduralStars, .simplifiedChinese): "程序化星空"
-        case (.selectedImage, .english): "Selected Image"
-        case (.selectedImage, .simplifiedChinese): "选择的图片"
         case (.liveDesktop, .english): "Live Desktop"
         case (.liveDesktop, .simplifiedChinese): "实时桌面"
+        case (.selectedImage, .english): "Selected Image"
+        case (.selectedImage, .simplifiedChinese): "选择的图片"
         }
     }
 }
@@ -103,7 +100,18 @@ final class AppState: ObservableObject {
             )
         }
     }
-    @Published var desktopCaptureState: DesktopCaptureState = .disabled
+    @Published var desktopCaptureState: DesktopCaptureState = .disabled {
+        didSet {
+            guard let path = ProcessInfo.processInfo.environment[
+                "BLACKHOLE_DIAGNOSTIC_CAPTURE_STATE"
+            ] else { return }
+            try? desktopCaptureState.description(language: .english).write(
+                toFile: path,
+                atomically: true,
+                encoding: .utf8
+            )
+        }
+    }
     @Published var backgroundMode: BackgroundMode {
         didSet { UserDefaults.standard.set(backgroundMode.rawValue, forKey: "backgroundMode") }
     }
@@ -112,32 +120,84 @@ final class AppState: ObservableObject {
     let trashManager = TrashManager()
     let settingsStore = SettingsStore()
     weak var windowController: BlackHoleWindowController?
+    private lazy var settingsWindowController = SettingsWindowController(
+        appState: self
+    )
     private var refreshTask: Task<Void, Never>?
+    private var permissionObserver: AnyCancellable?
+    private static let liveDesktopRequestedKey = "liveDesktopRequested"
+    private static let overlayLayerMigrationKey = "overlayAboveWindowsV2"
 
     init() {
         rendererSettings = settingsStore.loadRenderSettings()
         language = AppLanguage(
             rawValue: UserDefaults.standard.string(forKey: "appLanguage") ?? ""
         ) ?? .english
-        displayMode = DisplayMode(
+        let savedDisplayMode = DisplayMode(
             rawValue: UserDefaults.standard.string(forKey: "displayMode") ?? ""
-        ) ?? .desktopOnly
+        ) ?? .alwaysOnTop
+        // Earlier builds defaulted to the desktop-icon window level, which
+        // placed the lensed capture below ordinary app windows. Migrate that
+        // legacy default once so distortion is composited above the real page.
+        let resolvedDisplayMode: DisplayMode
+        if !UserDefaults.standard.bool(
+            forKey: Self.overlayLayerMigrationKey
+        ), savedDisplayMode == .desktopOnly {
+            resolvedDisplayMode = .alwaysOnTop
+        } else {
+            resolvedDisplayMode = savedDisplayMode
+        }
+        displayMode = resolvedDisplayMode
+        UserDefaults.standard.set(
+            true,
+            forKey: Self.overlayLayerMigrationKey
+        )
+        UserDefaults.standard.set(
+            resolvedDisplayMode.rawValue,
+            forKey: "displayMode"
+        )
         positionLocked = UserDefaults.standard.object(forKey: "positionLocked") as? Bool ?? true
-        desktopCaptureEnabled =
-            UserDefaults.standard.object(forKey: "desktopCaptureEnabled") as? Bool ?? false
-        backgroundMode = BackgroundMode(
+        let savedBackgroundMode = BackgroundMode(
             rawValue: UserDefaults.standard.string(forKey: "backgroundMode") ?? ""
-        ) ?? .proceduralStars
+        ) ?? .liveDesktop
+        let liveDesktopRequested = savedBackgroundMode == .liveDesktop
+        let permissionAvailable = CGPreflightScreenCaptureAccess()
+        desktopCaptureEnabled = liveDesktopRequested && permissionAvailable
+        backgroundMode = savedBackgroundMode
+        UserDefaults.standard.set(
+            savedBackgroundMode.rawValue,
+            forKey: "backgroundMode"
+        )
         selectedImageURL = UserDefaults.standard.string(
             forKey: "selectedImagePath"
         ).map(URL.init(fileURLWithPath:))
+        if liveDesktopRequested {
+            UserDefaults.standard.set(
+                true,
+                forKey: Self.liveDesktopRequestedKey
+            )
+            desktopCaptureState = permissionAvailable
+                ? .requestingPermission
+                : .disabled
+        }
+        permissionObserver = NotificationCenter.default.publisher(
+            for: NSApplication.didBecomeActiveNotification
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] _ in
+            Task { @MainActor in
+                self?.activateCaptureIfPermissionChanged()
+            }
+        }
     }
 
     var normalizedMass: Float {
         if let bytes = demoMass.bytes {
             return TrashStatistics.normalizedMass(totalBytes: bytes)
         }
-        return TrashStatistics.normalizedMass(totalBytes: statistics.totalBytes)
+        return TrashStatistics.visibleIdleMass(
+            totalBytes: statistics.totalBytes
+        )
     }
 
     /// Filesystem state remains authoritative; this only controls whether a
@@ -151,12 +211,7 @@ final class AppState: ObservableObject {
     }
 
     func openSettings() {
-        NSApp.activate(ignoringOtherApps: true)
-        NSApp.sendAction(
-            Selector(("showSettingsWindow:")),
-            to: nil,
-            from: nil
-        )
+        settingsWindowController.show()
     }
 
     func refreshTrash() {
@@ -210,27 +265,70 @@ final class AppState: ObservableObject {
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else {
             desktopCaptureEnabled = false
+            desktopCaptureState = .disabled
             return
         }
 
-        desktopCaptureState = .requestingPermission
-        let permitted = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
-        guard permitted else {
+        recheckDesktopCapturePermission()
+    }
+
+    func recheckDesktopCapturePermission() {
+        UserDefaults.standard.set(
+            true,
+            forKey: Self.liveDesktopRequestedKey
+        )
+        backgroundMode = .liveDesktop
+        windowController?.applyBackgroundMode()
+        guard CGPreflightScreenCaptureAccess() else {
+            NSApp.activate(ignoringOtherApps: true)
+            let granted = CGRequestScreenCaptureAccess()
             desktopCaptureEnabled = false
-            desktopCaptureState = .denied
+            desktopCaptureState =
+                CapturePresentationPolicy.stateAfterPermissionRequest(
+                    requestGranted: granted,
+                    permissionPreflightPassed:
+                        CGPreflightScreenCaptureAccess()
+                )
             return
         }
+        desktopCaptureState = .requestingPermission
         desktopCaptureEnabled = true
         Task { await windowController?.setDesktopCaptureEnabled(true) }
     }
 
+    private func activateCaptureIfPermissionChanged() {
+        guard UserDefaults.standard.bool(
+            forKey: Self.liveDesktopRequestedKey
+        ),
+        !desktopCaptureEnabled,
+        CGPreflightScreenCaptureAccess()
+        else { return }
+        recheckDesktopCapturePermission()
+    }
+
+    func quitToApplyScreenRecordingPermission() {
+        NSApp.terminate(nil)
+    }
+
+    func openScreenRecordingSettings() {
+        guard let url = URL(
+            string:
+                "x-apple.systempreferences:com.apple.preference.security" +
+                "?Privacy_ScreenCapture"
+        ) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     func setBackgroundMode(_ mode: BackgroundMode) {
+        if mode != .liveDesktop {
+            UserDefaults.standard.set(
+                false,
+                forKey: Self.liveDesktopRequestedKey
+            )
+        }
         backgroundMode = mode
         windowController?.applyBackgroundMode()
         switch mode {
-        case .proceduralStars:
-            setDesktopCaptureEnabled(false)
-            windowController?.setSelectedImage(nil)
         case .selectedImage:
             setDesktopCaptureEnabled(false)
             if selectedImageURL == nil { chooseBackgroundImage() }

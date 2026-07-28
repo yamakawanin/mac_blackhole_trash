@@ -22,12 +22,59 @@ struct SettingsView: View {
                 Picker(t("Appearance", "外观"), selection: appearanceBinding) {
                     ForEach(AppearancePreset.allCases) { Text($0.title).tag($0) }
                 }
-                Picker(t("Quality", "质量"), selection: qualityBinding) {
-                    ForEach(QualityPreset.allCases) { Text($0.title).tag($0) }
+                Picker(
+                    t("Performance usage", "性能占用"),
+                    selection: qualityBinding
+                ) {
+                    ForEach(QualityPreset.allCases) {
+                        Text($0.title(language: appState.language)).tag($0)
+                    }
                 }
+                Text(t(
+                    "Controls frame rate, render resolution, ray steps, particles, and bloom.",
+                    "同时控制帧率、渲染分辨率、光线步数、粒子和泛光。"
+                ))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle(
+                    t("Gravitational Lensing", "引力透镜"),
+                    isOn: setting(\.lensingEnabled)
+                )
+                Toggle(
+                    t("Reference RK4 (512 steps)", "参考 RK4（512 步）"),
+                    isOn: setting(\.referenceRK4Mode)
+                )
                 Toggle(
                     t("Cursor Gravitational Optics", "鼠标引力透镜像"),
                     isOn: setting(\.cursorAfterimageEnabled)
+                )
+                Toggle(
+                    t("Historical Cursor Delay", "鼠标历史延迟像"),
+                    isOn: setting(\.cursorDelayEnabled)
+                )
+                Toggle(
+                    t("Finder Drag Retrolensing", "Finder 拖拽反向透镜像"),
+                    isOn: setting(\.dragProxyRetrolensingEnabled)
+                )
+                Toggle(
+                    t("Autonomous Movement", "自主移动"),
+                    isOn: setting(\.autonomousMovementEnabled)
+                )
+                Picker(
+                    t("Movement Speed", "移动速度"),
+                    selection: setting(\.movementSpeedPreset)
+                ) {
+                    ForEach(MovementSpeedPreset.allCases) {
+                        Text($0.rawValue.capitalized).tag($0)
+                    }
+                }
+                Toggle(
+                    t("Local Optical Perturbation", "局部光学扰动"),
+                    isOn: setting(\.localPerturbationEnabled)
+                )
+                Toggle(
+                    t("Disk Precession", "吸积结构进动"),
+                    isOn: setting(\.precessionEnabled)
                 )
                 Toggle(
                     t("File absorption animation", "文件吸收动画"),
@@ -59,6 +106,10 @@ struct SettingsView: View {
                     Slider(value: setting(\.cursorAfterimageIntensity), in: 0...1)
                         .frame(width: 230)
                 }
+                LabeledContent(t("Cursor delay strength", "鼠标延迟强度")) {
+                    Slider(value: setting(\.cursorDelayStrength), in: 0.25...2)
+                        .frame(width: 230)
+                }
                 Divider()
                 LabeledContent(t("Trash", "废纸篓")) {
                     HStack {
@@ -75,13 +126,20 @@ struct SettingsView: View {
 
             ScrollView {
                 Form {
-                    settingSlider(t("Black-hole radius", "黑洞半径"), \.holeRadius, 0.005...0.1)
+                    settingSlider(
+                        t("Black-hole radius", "黑洞半径"),
+                        \.holeRadius,
+                        0.005...0.16
+                    )
                     settingSlider(t("Lens depth", "透镜深度"), \.lensDepth, 0...20)
                     settingSlider(t("Star gain", "星光增益"), \.starGain, 0...2)
                     settingSlider(t("Disk inner radius", "吸积盘内半径"), \.diskInner, 1.6...8)
                     settingSlider(t("Disk outer radius", "吸积盘外半径"), \.diskOuter, 4...20)
                     settingSlider(t("Disk inclination", "吸积盘倾角"), \.diskInclination, 0...1.5707)
                     settingSlider(t("Disk roll", "吸积盘旋转角"), \.diskRoll, -3.1416...3.1416)
+                    settingSlider(t("Disk tilt", "吸积结构倾角"), \.diskTiltDegrees, 0...6)
+                    settingSlider(t("Precession speed", "进动速度"), \.precessionSpeed, 0...0.5)
+                    settingSlider(t("Nutation", "章动幅度"), \.nutationDegrees, 0...1.25)
                     settingSlider(t("Disk emission", "吸积盘发光强度"), \.diskEmission, 0...4)
                     settingSlider(t("Disk opacity", "吸积盘不透明度"), \.diskOpacity, 0...1)
                     settingSlider(t("Disk temperature", "吸积盘温度"), \.diskTemperature, 2000...20000)
@@ -101,6 +159,14 @@ struct SettingsView: View {
                         \.absorptionCaptureStrength,
                         0...2
                     )
+                    Picker(
+                        t("Absorption quality", "吸积质量"),
+                        selection: setting(\.absorptionQualityPreset)
+                    ) {
+                        ForEach(QualityPreset.allCases) {
+                            Text($0.title).tag($0)
+                        }
+                    }
                     settingSlider(
                         t("Tidal deformation", "潮汐形变强度"),
                         \.tidalDeformationStrength,
@@ -139,8 +205,8 @@ struct SettingsView: View {
                     Stepper(
                         "\(t("Geodesic steps", "测地线步数")): \(appState.rendererSettings.geodesicSteps)",
                         value: setting(\.geodesicSteps),
-                        in: 16...96,
-                        step: 4
+                        in: 48...512,
+                        step: 16
                     )
                     Stepper(
                         "\(t("Particle count", "粒子数量")): \(appState.rendererSettings.particleCount)",
@@ -180,13 +246,39 @@ struct SettingsView: View {
                         appState.desktopCaptureState == .active
                             ? Color.green : Color.secondary
                     )
-                if appState.backgroundMode == .liveDesktop,
-                   appState.desktopCaptureState != .active {
+                if appState.desktopCaptureState != .active {
                     Button(t(
-                        "Enable / Retry Live Desktop Lensing…",
-                        "启用 / 重试实时桌面引力透镜…"
+                        appState.desktopCaptureState == .disabled
+                            ? "Enable Live Desktop Lensing…"
+                            : "Recheck permission and enable",
+                        appState.desktopCaptureState == .disabled
+                            ? "启用实时桌面引力透镜…"
+                            : "重新检测权限并启用"
                     )) {
-                        appState.setDesktopCaptureEnabled(true)
+                        if appState.desktopCaptureState == .disabled {
+                            appState.setDesktopCaptureEnabled(true)
+                        } else {
+                            appState.recheckDesktopCapturePermission()
+                        }
+                    }
+                    Button(t(
+                        "Open Screen Recording Settings…",
+                        "打开屏幕录制设置…"
+                    )) {
+                        appState.openScreenRecordingSettings()
+                    }
+                }
+                if appState.desktopCaptureState == .restartRequired {
+                    Text(t(
+                        "macOS applies a newly granted Screen Recording permission after the app is relaunched. This app will remember Live Desktop and retry automatically next launch.",
+                        "macOS 会在程序重新启动后应用新授予的屏幕录制权限。本程序会记住“实时桌面”，下次启动时自动重新检测并启用。"
+                    ))
+                        .foregroundStyle(.orange)
+                    Button(t(
+                        "Quit now to apply permission",
+                        "立即退出以应用权限"
+                    )) {
+                        appState.quitToApplyScreenRecordingPermission()
                     }
                 }
                 Text(t(
@@ -279,14 +371,26 @@ struct SettingsView: View {
         _ keyPath: WritableKeyPath<RenderSettings, Float>,
         _ range: ClosedRange<Float>
     ) -> some View {
-        LabeledContent(title) {
+        let boundedValue = Binding<Float> {
+            appState.rendererSettings[keyPath: keyPath]
+        } set: { value in
+            appState.rendererSettings[keyPath: keyPath] =
+                min(max(value, range.lowerBound), range.upperBound)
+            appState.persistSettings()
+        }
+        return LabeledContent(title) {
             HStack {
-                Slider(value: setting(keyPath), in: range)
-                Text(appState.rendererSettings[keyPath: keyPath], format: .number.precision(.fractionLength(2)))
+                Slider(value: boundedValue, in: range)
+                TextField(
+                    "",
+                    value: boundedValue,
+                    format: .number.precision(.fractionLength(0...3))
+                )
+                    .textFieldStyle(.roundedBorder)
                     .monospacedDigit()
-                    .frame(width: 70, alignment: .trailing)
+                    .frame(width: 76, alignment: .trailing)
             }
-            .frame(width: 340)
+            .frame(width: 350)
         }
     }
 }

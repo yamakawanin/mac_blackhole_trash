@@ -14,5 +14,15 @@ final class MassMappingTests: XCTestCase {
             TrashStatistics.normalizedMass(totalBytes: 1_000_000_000)
         )
     }
-}
 
+    func testRealEmptyTrashRetainsVisibleIdleDropTargetMass() {
+        XCTAssertEqual(
+            TrashStatistics.visibleIdleMass(totalBytes: 0),
+            TrashStatistics.minimumIdleMass
+        )
+        XCTAssertEqual(
+            TrashStatistics.normalizedMass(totalBytes: 0),
+            0
+        )
+    }
+}

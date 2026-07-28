@@ -13,8 +13,9 @@ final class FileAbsorptionTests: XCTestCase {
         XCTAssertEqual(event.phase(at: 10), .committed)
         XCTAssertEqual(event.phase(at: 10.3), .tidalStretch)
         XCTAssertEqual(event.phase(at: 10.5), .fragmentation)
-        XCTAssertEqual(event.phase(at: 10.75), .infall)
-        XCTAssertEqual(event.phase(at: 10.95), .horizonCrossing)
+        XCTAssertEqual(event.phase(at: 10.75), .particleInfall)
+        XCTAssertEqual(event.phase(at: 10.9), .horizonCrossing)
+        XCTAssertEqual(event.phase(at: 10.97), .response)
         XCTAssertEqual(event.phase(at: 11), .completed)
     }
 

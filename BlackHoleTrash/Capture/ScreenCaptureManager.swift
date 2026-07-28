@@ -8,15 +8,16 @@ enum DesktopCaptureState: Equatable {
     case disabled
     case requestingPermission
     case active
+    case restartRequired
     case denied
     case failed(String)
 
     func description(language: AppLanguage) -> String {
         switch (self, language) {
         case (.disabled, .english):
-            "Disabled — procedural fallback is active"
+            "Live Desktop is disabled"
         case (.disabled, .simplifiedChinese):
-            "已停用 — 当前使用程序化背景"
+            "实时桌面已停用"
         case (.requestingPermission, .english):
             "Requesting Screen Recording permission…"
         case (.requestingPermission, .simplifiedChinese):
@@ -25,10 +26,14 @@ enum DesktopCaptureState: Equatable {
             "Active — real desktop pixels are locally lensed"
         case (.active, .simplifiedChinese):
             "已启用 — 正在本机扭曲真实桌面像素"
+        case (.restartRequired, .english):
+            "Permission changed — quit and reopen this app, then recheck"
+        case (.restartRequired, .simplifiedChinese):
+            "权限已更改 — 请退出并重新打开本程序，然后重新检测"
         case (.denied, .english):
-            "Permission denied — procedural fallback is active"
+            "Permission denied — grant Screen Recording to show the desktop"
         case (.denied, .simplifiedChinese):
-            "权限被拒绝 — 当前使用程序化背景"
+            "权限被拒绝 — 请授予屏幕录制权限以显示桌面"
         case (.failed(let message), .english):
             "Capture failed: \(message)"
         case (.failed(let message), .simplifiedChinese):
@@ -103,7 +108,9 @@ final class ScreenCaptureManager: NSObject, SCStreamOutput, SCStreamDelegate,
         configuration.preservesAspectRatio = true
         configuration.shouldBeOpaque = true
         configuration.captureResolution = .best
-        configuration.colorSpaceName = CGColorSpace.sRGB
+        // Leave colorSpaceName unspecified. ScreenCaptureKit then preserves
+        // the source display's color space instead of converting a Color LCD
+        // or Display P3 desktop to sRGB before it reaches the overlay.
         _ = backingScale
 
         let newStream = SCStream(

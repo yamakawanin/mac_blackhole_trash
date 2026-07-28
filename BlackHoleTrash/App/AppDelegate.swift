@@ -15,6 +15,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         trashMonitor?.start()
         appState.refreshTrash()
+        if appState.backgroundMode == .liveDesktop,
+           !appState.desktopCaptureEnabled {
+            DispatchQueue.main.async { [weak appState] in
+                appState?.recheckDesktopCapturePermission()
+            }
+        }
+        #if DEBUG
+        if ProcessInfo.processInfo.environment[
+            "BLACKHOLE_DIAGNOSTIC_OPEN_SETTINGS"
+        ] == "1" {
+            DispatchQueue.main.async { [weak appState] in
+                appState?.openSettings()
+            }
+        }
+        #endif
     }
 
     func applicationWillTerminate(_ notification: Notification) {

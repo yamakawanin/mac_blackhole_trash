@@ -72,6 +72,17 @@ struct CursorOpticsUniforms {
     uint padding;
 };
 
+struct DragOpticsUniforms {
+    float2 sourcePosition;
+    float2 textureSizePixels;
+    float2 anchorPixels;
+    float2 velocity;
+    float intensity;
+    float directSuppressionRadiusPixels;
+    uint enabled;
+    uint itemCount;
+};
+
 struct FileAbsorptionUniforms {
     float2 sourcePosition;
     float2 inheritedVelocity;
@@ -87,9 +98,9 @@ struct FileAbsorptionUniforms {
     float redshiftStrength;
     float timeSlowingStrength;
     float responseStrength;
+    float horizonRadius;
     uint debugMode;
     uint generation;
-    uint padding;
 };
 
 struct ShaderRenderSettings {
@@ -115,6 +126,26 @@ struct ShaderRenderSettings {
     float bloomRadius;
     uint geodesicSteps;
     uint particleCount;
+    float diskTiltRadians;
+    float precessionSpeed;
+    float nutationRadians;
+    uint precessionEnabled;
+    uint lensingEnabled;
 };
+
+static inline float blackHoleVisualMassScale(
+    float normalizedMass,
+    float collapseProgress
+) {
+    float scale = mix(0.85, 1.42, saturate(normalizedMass));
+    if (collapseProgress > 0.0) {
+        scale *= mix(
+            1.0,
+            0.18,
+            smoothstep(0.2, 1.0, collapseProgress)
+        );
+    }
+    return scale;
+}
 
 #endif

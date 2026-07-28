@@ -15,6 +15,7 @@ Recording. Before the system request, the app explains that capture:
 - is processed locally, never saved, and never uploaded.
 
 The UI reports **Active** only after receiving a complete ScreenCaptureKit
-frame. Denial, missing frames, or stream failure clears the texture and uses
-procedural fallback without claiming that real desktop pixels are distorted.
-Selected Image and Procedural Stars require no Screen Recording access.
+frame. Denial, missing frames, or stream failure clears the live texture and
+keeps the affected layer transparent rather than substituting synthetic
+pixels or claiming that real desktop pixels are distorted. Selected Image
+requires no Screen Recording access.

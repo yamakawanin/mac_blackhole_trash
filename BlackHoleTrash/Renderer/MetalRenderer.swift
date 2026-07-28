@@ -52,7 +52,9 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     private let compositePipeline: MTLRenderPipelineState
     private let particleUpdatePipeline: MTLComputePipelineState
     private let particleRenderPipeline: MTLRenderPipelineState
+    private let fileMeshPipeline: MTLRenderPipelineState
     private let fileFragmentPipeline: MTLRenderPipelineState
+    private let fileTrailPipeline: MTLRenderPipelineState
     private let fileDustPipeline: MTLRenderPipelineState
     private let fileParticleUpdatePipeline: MTLComputePipelineState
     private let absorptionParticleBuffer: MTLBuffer
@@ -79,10 +81,19 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     private var displayedMass: Float = 0
     private var diagnosticFramePath =
         ProcessInfo.processInfo.environment["BLACKHOLE_CAPTURE_FRAME"]
-    private var diagnosticFrameDelay = 20
+    private var diagnosticFrameDelay = ProcessInfo.processInfo.environment[
+        "BLACKHOLE_CAPTURE_DELAY"
+    ].flatMap(Int.init) ?? 20
     private let diagnosticCursorEnabled =
         ProcessInfo.processInfo.environment[
             "BLACKHOLE_DIAGNOSTIC_CURSOR"
+        ] == "1"
+    private let diagnosticMass = ProcessInfo.processInfo.environment[
+        "BLACKHOLE_DIAGNOSTIC_MASS"
+    ].flatMap(Float.init)
+    private let diagnosticBackgroundEnabled =
+        ProcessInfo.processInfo.environment[
+            "BLACKHOLE_DIAGNOSTIC_BACKGROUND"
         ] == "1"
 
     var normalizedMass: Float = 0
@@ -100,7 +111,6 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     var reduceMotion = false
     var captureTextureProvider: (() -> MTLTexture?)?
     var captureUVRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-    var proceduralBackgroundEnabled = true
     private var selectedImageTexture: MTLTexture?
     private var proxyIconTexture: MTLTexture?
     private var cursorTexture: MTLTexture?
@@ -111,7 +121,10 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     var onDiagnostics: ((RendererDiagnostics) -> Void)?
     private(set) var temporalHistoryGeneration: UInt64 = 0
 
-    init?(view: MTKView) {
+    init?(view: MTKView, outputColorSpace: CGColorSpace? = nil) {
+        let destinationColorSpace =
+            outputColorSpace ??
+            CGColorSpace(name: CGColorSpace.sRGB)!
         guard let device = view.device ?? MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue(),
               let library = device.makeDefaultLibrary(),
@@ -125,8 +138,11 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
               let particleUpdate = library.makeFunction(name: "particleUpdateKernel"),
               let particleVertex = library.makeFunction(name: "particleVertex"),
               let particleFragment = library.makeFunction(name: "particleFragment"),
+              let fileMeshVertex = library.makeFunction(name: "fileMeshVertex"),
               let fileFragmentVertex = library.makeFunction(name: "fileFragmentVertex"),
               let fileFragmentFragment = library.makeFunction(name: "fileFragmentFragment"),
+              let fileTrailVertex = library.makeFunction(name: "fileTrailVertex"),
+              let fileTrailFragment = library.makeFunction(name: "fileTrailFragment"),
               let fileDustVertex = library.makeFunction(name: "fileDustVertex"),
               let fileDustFragment = library.makeFunction(name: "fileDustFragment"),
               let fileParticleUpdate = library.makeFunction(
@@ -207,7 +223,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                   function: fileParticleUpdate
               ),
               let absorptionBuffer = device.makeBuffer(
-                  length: 1_500 * 32,
+                  length: 2_048 * 64,
                   options: .storageModeShared
               )
         else { return nil }
@@ -238,9 +254,19 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                 additive ? .one : .oneMinusSourceAlpha
             return try? device.makeRenderPipelineState(descriptor: descriptor)
         }
-        guard let fileFragments = makeMatterPipeline(
+        guard let fileMesh = makeMatterPipeline(
+                  vertexFunction: fileMeshVertex,
+                  fragmentFunction: fileFragmentFragment,
+                  additive: false
+              ),
+              let fileFragments = makeMatterPipeline(
                   vertexFunction: fileFragmentVertex,
                   fragmentFunction: fileFragmentFragment,
+                  additive: false
+              ),
+              let fileTrails = makeMatterPipeline(
+                  vertexFunction: fileTrailVertex,
+                  fragmentFunction: fileTrailFragment,
                   additive: false
               ),
               let fileDust = makeMatterPipeline(
@@ -249,7 +275,9 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                   additive: true
               )
         else { return nil }
+        fileMeshPipeline = fileMesh
         fileFragmentPipeline = fileFragments
+        fileTrailPipeline = fileTrails
         fileDustPipeline = fileDust
 
         super.init()
@@ -260,9 +288,17 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         }
         view.device = device
         view.delegate = self
+        // Matching transfer functions preserve capture code values while the
+        // layer's native display profile supplies the correct primaries.
         view.colorPixelFormat = .bgra8Unorm_srgb
         view.framebufferOnly = false
         view.clearColor = MTLClearColorMake(0, 0, 0, 0)
+        if let metalLayer = view.layer as? CAMetalLayer {
+            metalLayer.isOpaque = false
+            // Core Animation color-matches the drawable using the same native
+            // profile as the ScreenCaptureKit source display.
+            metalLayer.colorspace = destinationColorSpace
+        }
         view.isPaused = false
         view.enableSetNeedsDisplay = false
         view.preferredFramesPerSecond = 30
@@ -303,19 +339,22 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         let burst = burstProgress(now: now)
         let absorptionPulse: Float = {
             guard let progress = consumption?.progress else { return 0 }
-            return exp(-pow((progress - 0.92) / 0.08, 2)) *
-                settings.absorptionResponseStrength * 0.22
+            let responseTime = max((progress - 0.88) / 0.12, 0)
+            let damped = exp(-3.2 * responseTime) *
+                sin(responseTime * .pi * 3)
+            return max(damped, 0) *
+                settings.absorptionResponseStrength * 0.18
         }()
         let delta = Float(min(max(now - previousTime, 0), 0.1))
-        displayedMass += (normalizedMass - displayedMass) * min(delta * 2.8, 1)
+        let targetMass = diagnosticMass.map { min(max($0, 0), 1) } ??
+            normalizedMass
+        displayedMass += (targetMass - displayedMass) * min(delta * 2.8, 1)
         let particleCount = effectiveParticleCount()
-        let idlePixels = 3 * displayedMass
-        let centre = SIMD2<Float>(
-            0.5 + sin(Float(now - startTime) * 0.71) *
-                idlePixels / Float(max(view.drawableSize.width, 1)),
-            0.5 + cos(Float(now - startTime) * 0.59) *
-                idlePixels / Float(max(view.drawableSize.height, 1))
-        )
+        // The window controller moves the logical center and hit target
+        // together. Inside each local renderer the logical center is exact;
+        // optical "life" is applied to mass/ring parameters, never by
+        // separating the visible hole from its clickable center.
+        let centre = SIMD2<Float>(0.5, 0.5)
         var frame = FrameUniforms(
             resolution: SIMD2(Float(view.drawableSize.width), Float(view.drawableSize.height)),
             time: Float(now - startTime),
@@ -342,8 +381,22 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         )
         previousTime = now
         frameIndex &+= 1
-        var pointer = makeInteractionUniforms(viewSize: view.drawableSize)
+        // AppKit interaction coordinates are points in MTKView bounds, not
+        // backing pixels. Normalize against bounds so Retina scale does not
+        // shift the foreground source by a factor of two.
+        var pointer = makeInteractionUniforms(viewSize: view.bounds.size)
         var shaderSettings = ShaderRenderSettings(settings)
+        if settings.localPerturbationEnabled && displayedMass > 0 {
+            let t = Float(now - startTime)
+            let perturbation =
+                sin(t * 0.47 + 0.3) * 0.0045 +
+                sin(t * 0.83 + 1.7) * 0.0025
+            shaderSettings.holeRadius *= 1 + perturbation
+            shaderSettings.bloomIntensity *= 1 +
+                sin(t * 0.61 + 2.1) * 0.045
+        }
+        shaderSettings.holeRadius *= 1 + absorptionPulse * 0.025
+        shaderSettings.bloomIntensity *= 1 + absorptionPulse * 0.16
         shaderSettings.holeRadius *= Float(
             600 / max(view.bounds.height, 1)
         )
@@ -363,7 +416,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             isActive: capturedTexture == nil ? 0 : 1,
             imageActive: selectedImageTexture == nil ? 0 : 1,
             proxyIconsActive: proxyIconTexture == nil ? 0 : 1,
-            proceduralActive: proceduralBackgroundEnabled ? 1 : 0
+            proceduralActive: diagnosticBackgroundEnabled ? 1 : 0
         )
         let cursorPosition = diagnosticCursorEnabled
             ? CGPoint(
@@ -373,6 +426,8 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             : cursorPositionProvider?()
         cursorHistory.record(position: cursorPosition, at: now)
         var cursorSamples = cursorHistory.delayTable(now: now)
+        let delayStrength = settings.cursorDelayEnabled
+            ? max(settings.cursorDelayStrength, 0.01) : 0
         var cursorOptics = CursorOpticsUniforms(
             textureSizePixels: cursorTextureSize,
             hotspotPixels: cursorHotspot,
@@ -380,7 +435,9 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                 SIMD2(Float($0.x), Float($0.y))
             } ?? SIMD2(-10, -10),
             directSuppressionRadiusPixels: 18,
-            maximumDelay: 1.6,
+            // The shader maps geometric travel time into this fixed history
+            // table. A smaller denominator selects an older sample.
+            maximumDelay: delayStrength > 0 ? 1.6 / delayStrength : 160,
             intensity: diagnosticCursorEnabled
                 ? 1 : settings.cursorAfterimageIntensity,
             sampleCount: UInt32(cursorSamples.count),
@@ -389,6 +446,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             debugMode: settings.debugMode.shaderValue,
             padding: 0
         )
+        var dragOptics = makeDragOpticsUniforms(viewSize: view.bounds.size)
 
         encodeScene(
             commandBuffer,
@@ -406,7 +464,8 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             frame: &frame,
             settings: &shaderSettings,
             cursorSamples: &cursorSamples,
-            cursorOptics: &cursorOptics
+            cursorOptics: &cursorOptics,
+            dragOptics: &dragOptics
         )
         encodeFileAbsorption(
             commandBuffer,
@@ -418,6 +477,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             commandBuffer,
             target: hdrTexture,
             frame: &frame,
+            settings: &shaderSettings,
             count: Int(particleCount)
         )
         encodeBloom(
@@ -459,7 +519,9 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         encodeComposite(
             commandBuffer,
             pass: finalPass,
-            source: resolvedTexture
+            source: resolvedTexture,
+            frame: &frame,
+            settings: &shaderSettings
         )
         encodeDiagnosticFrameCapture(
             commandBuffer,
@@ -518,7 +580,8 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         frame: inout FrameUniforms,
         settings: inout ShaderRenderSettings,
         cursorSamples: inout [CursorDelaySample],
-        cursorOptics: inout CursorOpticsUniforms
+        cursorOptics: inout CursorOpticsUniforms,
+        dragOptics: inout DragOpticsUniforms
     ) {
         guard let encoder = buffer.makeRenderCommandEncoder(
             descriptor: renderPass(target: target, clear: true)
@@ -537,9 +600,17 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             length: MemoryLayout<CursorOpticsUniforms>.stride,
             index: 3
         )
+        encoder.setFragmentBytes(
+            &dragOptics,
+            length: MemoryLayout<DragOpticsUniforms>.stride,
+            index: 4
+        )
         encoder.setFragmentTexture(scene, index: 0)
         if let cursorTexture {
             encoder.setFragmentTexture(cursorTexture, index: 1)
+        }
+        if let proxyIconTexture {
+            encoder.setFragmentTexture(proxyIconTexture, index: 2)
         }
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
@@ -549,6 +620,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         _ buffer: MTLCommandBuffer,
         target: MTLTexture,
         frame: inout FrameUniforms,
+        settings: inout ShaderRenderSettings,
         count: Int
     ) {
         guard count > 0, let particleBuffer else { return }
@@ -575,6 +647,11 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             length: MemoryLayout<FrameUniforms>.stride,
             index: 1
         )
+        render.setVertexBytes(
+            &settings,
+            length: MemoryLayout<ShaderRenderSettings>.stride,
+            index: 2
+        )
         render.drawPrimitives(
             type: .point,
             vertexStart: 0,
@@ -596,7 +673,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         let itemCount = UInt32(min(max(event.itemCount, 1), 12))
         let fragments: UInt32
         let baseDust: UInt32
-        switch settings.qualityPreset {
+        switch settings.absorptionQualityPreset {
         case .low:
             fragments = 12; baseDust = 300
         case .medium:
@@ -630,11 +707,21 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             redshiftStrength: settings.absorptionRedshiftStrength,
             timeSlowingStrength: settings.absorptionTimeSlowingStrength,
             responseStrength: settings.absorptionResponseStrength,
+            horizonRadius: max(
+                settings.holeRadius *
+                    UnifiedLensingModel.visualMassScale(
+                        normalizedMass: displayedMass,
+                        collapseProgress: collapseProgress(now: now)
+                    ),
+                0.003
+            ),
             debugMode: settings.debugMode.shaderValue,
-            generation: event.generation,
-            padding: 0
+            generation: event.generation
         )
-        if dust > 0, let compute = buffer.makeComputeCommandEncoder() {
+        let largeCount = itemCount * fragments
+        let simulatedCount = min(largeCount + dust, 2_048)
+        if simulatedCount > 0,
+           let compute = buffer.makeComputeCommandEncoder() {
             compute.label = "GPU file-matter semi-implicit integration"
             compute.setComputePipelineState(fileParticleUpdatePipeline)
             compute.setBuffer(absorptionParticleBuffer, offset: 0, index: 0)
@@ -653,7 +740,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                 128
             )
             compute.dispatchThreads(
-                MTLSize(width: Int(dust), height: 1, depth: 1),
+                MTLSize(width: Int(simulatedCount), height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(
                     width: width,
                     height: 1,
@@ -666,6 +753,23 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             descriptor: renderPass(target: target, clear: false)
         ) else { return }
         encoder.label = "Post-lensing file tidal matter"
+        if uniforms.progress < 0.52 {
+            encoder.setRenderPipelineState(fileMeshPipeline)
+            encoder.setVertexBytes(
+                &frame, length: MemoryLayout<FrameUniforms>.stride, index: 0
+            )
+            encoder.setVertexBytes(
+                &uniforms,
+                length: MemoryLayout<FileAbsorptionUniforms>.stride,
+                index: 1
+            )
+            encoder.setFragmentTexture(proxyIconTexture, index: 0)
+            encoder.drawPrimitives(
+                type: .triangle,
+                vertexStart: 0,
+                vertexCount: Int(itemCount * 15 * 15 * 6)
+            )
+        }
         encoder.setRenderPipelineState(fileFragmentPipeline)
         encoder.setVertexBytes(
             &frame, length: MemoryLayout<FrameUniforms>.stride, index: 0
@@ -675,6 +779,11 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             length: MemoryLayout<FileAbsorptionUniforms>.stride,
             index: 1
         )
+        encoder.setVertexBuffer(
+            absorptionParticleBuffer,
+            offset: 0,
+            index: 2
+        )
         encoder.setFragmentTexture(proxyIconTexture, index: 0)
         encoder.drawPrimitives(
             type: .triangle,
@@ -682,6 +791,26 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             vertexCount: Int(itemCount * fragments * 6)
         )
         if !reduceMotion {
+            encoder.setRenderPipelineState(fileTrailPipeline)
+            encoder.setVertexBytes(
+                &frame, length: MemoryLayout<FrameUniforms>.stride, index: 0
+            )
+            encoder.setVertexBytes(
+                &uniforms,
+                length: MemoryLayout<FileAbsorptionUniforms>.stride,
+                index: 1
+            )
+            encoder.setVertexBuffer(
+                absorptionParticleBuffer,
+                offset: 0,
+                index: 2
+            )
+            encoder.setFragmentTexture(proxyIconTexture, index: 0)
+            encoder.drawPrimitives(
+                type: .triangle,
+                vertexStart: 0,
+                vertexCount: Int(dust * 6)
+            )
             encoder.setRenderPipelineState(fileDustPipeline)
             encoder.setVertexBytes(
                 &frame, length: MemoryLayout<FrameUniforms>.stride, index: 0
@@ -781,7 +910,9 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     private func encodeComposite(
         _ buffer: MTLCommandBuffer,
         pass: MTLRenderPassDescriptor,
-        source: MTLTexture
+        source: MTLTexture,
+        frame: inout FrameUniforms,
+        settings: inout ShaderRenderSettings
     ) {
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].storeAction = .store
@@ -789,6 +920,16 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
         encoder.label = "Transparent local composite"
         encoder.setRenderPipelineState(compositePipeline)
+        encoder.setFragmentBytes(
+            &frame,
+            length: MemoryLayout<FrameUniforms>.stride,
+            index: 0
+        )
+        encoder.setFragmentBytes(
+            &settings,
+            length: MemoryLayout<ShaderRenderSettings>.stride,
+            index: 1
+        )
         encoder.setScissorRect(
             MTLScissorRect(
                 x: 0,
@@ -1065,6 +1206,32 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             isExternalDragActive: interaction.externalDragActive ? 1 : 0,
             cursorAfterimageEnabled:
                 settings.cursorAfterimageEnabled && !reduceMotion ? 1 : 0
+        )
+    }
+
+    private func makeDragOpticsUniforms(viewSize: CGSize) -> DragOpticsUniforms {
+        let safeSize = CGSize(
+            width: max(viewSize.width, 1),
+            height: max(viewSize.height, 1)
+        )
+        return DragOpticsUniforms(
+            sourcePosition: SIMD2(
+                Float(interaction.current.x / safeSize.width),
+                Float(1 - interaction.current.y / safeSize.height)
+            ),
+            textureSizePixels: SIMD2(64, 64),
+            anchorPixels: SIMD2(32, 32),
+            velocity: SIMD2(
+                Float(interaction.velocity.dx / safeSize.width),
+                Float(-interaction.velocity.dy / safeSize.height)
+            ),
+            intensity: 0.72,
+            directSuppressionRadiusPixels: 34,
+            enabled:
+                settings.dragProxyRetrolensingEnabled &&
+                interaction.externalDragActive &&
+                proxyIconTexture != nil ? 1 : 0,
+            itemCount: UInt32(proxyIconTexture?.arrayLength ?? 0)
         )
     }
 

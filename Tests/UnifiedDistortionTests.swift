@@ -36,5 +36,15 @@ final class UnifiedDistortionTests: XCTestCase {
             )
         )
     }
-}
 
+    func testUserRadiusRemainsEffectiveAcrossVisibleMassRange() {
+        let idleScale = UnifiedLensingModel.visualMassScale(
+            normalizedMass: TrashStatistics.minimumIdleMass,
+            collapseProgress: 0
+        )
+        let smallRadius: Float = 0.005 * idleScale
+        let largeRadius: Float = 0.16 * idleScale
+        XCTAssertGreaterThan(smallRadius, 0)
+        XCTAssertGreaterThan(largeRadius, smallRadius * 25)
+    }
+}

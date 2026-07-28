@@ -8,7 +8,8 @@ final class UniformLayoutTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<CaptureUniforms>.stride, 32)
         XCTAssertEqual(MemoryLayout<CursorDelaySample>.stride, 16)
         XCTAssertEqual(MemoryLayout<CursorOpticsUniforms>.stride, 56)
+        XCTAssertEqual(MemoryLayout<DragOpticsUniforms>.stride, 48)
         XCTAssertEqual(MemoryLayout<FileAbsorptionUniforms>.stride, 80)
-        XCTAssertEqual(MemoryLayout<ShaderRenderSettings>.stride, 88)
+        XCTAssertEqual(MemoryLayout<ShaderRenderSettings>.stride, 108)
     }
 }

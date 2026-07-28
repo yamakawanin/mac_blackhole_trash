@@ -3,12 +3,14 @@ import simd
 
 enum FileAbsorptionPhase: UInt32, CaseIterable, Sendable {
     case preview
+    case pendingTransaction
     case committed
     case capture
     case tidalStretch
     case fragmentation
-    case infall
+    case particleInfall
     case horizonCrossing
+    case response
     case completed
     case rejected
 }
@@ -34,12 +36,13 @@ struct FileAbsorptionEvent: Sendable {
     func phase(at time: TimeInterval) -> FileAbsorptionPhase {
         let p = progress(at: time)
         return switch p {
-        case ..<0.08: .committed
-        case ..<0.22: .capture
-        case ..<0.42: .tidalStretch
-        case ..<0.62: .fragmentation
-        case ..<0.86: .infall
-        case ..<1: .horizonCrossing
+        case ..<0.06: .committed
+        case ..<0.18: .capture
+        case ..<0.38: .tidalStretch
+        case ..<0.60: .fragmentation
+        case ..<0.84: .particleInfall
+        case ..<0.94: .horizonCrossing
+        case ..<1: .response
         default: .completed
         }
     }
@@ -60,7 +63,7 @@ struct FileAbsorptionUniforms {
     var redshiftStrength: Float = 1
     var timeSlowingStrength: Float = 1
     var responseStrength: Float = 1
+    var horizonRadius: Float = 0.025
     var debugMode: UInt32 = 0
     var generation: UInt32 = 0
-    var padding: UInt32 = 0
 }
